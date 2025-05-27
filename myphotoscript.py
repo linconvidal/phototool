@@ -35,6 +35,7 @@ PHOTO_EXTENSIONS = [
     ".cr3",  # Canon RAW
     ".nef",  # Nikon RAW
     ".arw",  # Sony RAW
+    ".raw",  # Lightroom RAW
     ".dng",  # Digital Negative (Adobe)
     ".rw2",  # Panasonic RAW
     ".orf",  # Olympus RAW
@@ -153,22 +154,28 @@ def calculate_file_checksum(file_path, algorithm="md5", buffer_size=65536):
 
 def files_are_identical(src_path, dest_path):
     """
-    Compare two files using checksum to determine if they're identical.
+    Compare two files using size and modification time to determine if they're identical.
+    For photo imports, this is much faster than checksums and sufficient for duplicate detection.
     """
     if not dest_path.exists():
         return False
 
-    # First quick check: compare file sizes
-    if src_path.stat().st_size != dest_path.stat().st_size:
+    src_stat = src_path.stat()
+    dest_stat = dest_path.stat()
+
+    # Compare file sizes first (fastest check)
+    if src_stat.st_size != dest_stat.st_size:
         return False
 
-    # Then do the more expensive checksum comparison
-    src_checksum = calculate_file_checksum(src_path)
-    dest_checksum = calculate_file_checksum(dest_path)
+    # Compare modification times (very fast and reliable for photo imports)
+    # Allow 2 second tolerance for filesystem timestamp precision differences
+    time_diff = abs(src_stat.st_mtime - dest_stat.st_mtime)
+    if time_diff > 2:
+        return False
 
-    if src_checksum and dest_checksum:
-        return src_checksum == dest_checksum
-    return False
+    # If size and mtime match, assume files are identical
+    # This is safe for photo imports where we're copying from SD cards
+    return True
 
 
 def build_destination_folder(root_folder, year, month):
