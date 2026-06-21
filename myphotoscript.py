@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 
 import os
+import errno
+import json
 import shutil
 import subprocess
 from pathlib import Path
+from collections import defaultdict
 import datetime
 import hashlib
 import concurrent.futures
 import threading
 
 import inquirer
-import exiftool  # uses exiftool under the hood
 from rich.console import Console
 from rich.progress import (
     Progress,
@@ -18,11 +20,9 @@ from rich.progress import (
     BarColumn,
     SpinnerColumn,
     TimeElapsedColumn,
-    TaskID,
 )
 from rich.panel import Panel
 from rich.table import Table
-from rich.text import Text
 
 # Initialize rich console
 console = Console()
@@ -65,71 +65,188 @@ SIDECAR_EXTENSIONS = [
     ".fp3",  # Other sidecar formats
 ]
 
+# errno values that mean "the drive went away mid-operation" across platforms.
+# macOS yanks raise ENXIO (6); Linux typically raises EIO (5) or ENODEV (19).
+DISCONNECT_ERRNOS = {errno.ENXIO, errno.EIO, errno.ENODEV}
+
+# Folder used when no trustworthy capture date can be determined for a file.
+UNKNOWN_DATE_FOLDER = "Unknown-Date"
+# Suffix used to keep a same-name-but-different-content file instead of overwriting.
+CONFLICT_SUFFIX = "__dup"
+# Hashing config for integrity verification / duplicate detection.
+HASH_ALGORITHM = "md5"
+HASH_BUFFER = 1024 * 1024  # 1 MiB
+
+# Per-destination-path locks: serialize the (resolve name -> copy) sequence so two
+# workers can never race on the same final path. Created lazily, cleared per import.
+_dest_locks = {}
+_dest_locks_master = threading.Lock()
+
+
+def is_disconnect_error(exc):
+    """True if exc looks like the storage device was disconnected mid-operation."""
+    return isinstance(exc, OSError) and exc.errno in DISCONNECT_ERRNOS
+
+
 # -----------------------------------------
-# 1. EXIF Functions
+# 1. EXIF / capture-date functions
 # -----------------------------------------
 
 
-def get_exif_date(image_path):
+def read_exif_dates(paths, chunk_size=300, timeout=120):
     """
-    Attempt to retrieve 'DateTimeOriginal' (or a fallback) from the file's metadata.
-    Returns (year, month) as strings, or None if not found.
+    Batch-read capture-date strings for many files using one exiftool process per
+    chunk (instead of spawning exiftool per file). Returns {str(path): date_str|None}.
+
+    Robust by design: a missing exiftool binary, a per-chunk timeout, or a parse
+    error simply leaves those paths absent from the result, so callers fall back to
+    file mtime rather than crashing or hanging the whole import.
     """
-    metadata_keys = [
-        "EXIF:DateTimeOriginal",
-        "EXIF:CreateDate",
-        "QuickTime:CreateDate",  # in case of MOV or MP4
+    results = {}
+    str_paths = [str(p) for p in paths]
+    if not str_paths:
+        return results
+
+    date_tags = [
+        "-DateTimeOriginal",
+        "-CreateDate",
+        "-QuickTime:CreateDate",
+        "-MediaCreateDate",
     ]
 
+    for i in range(0, len(str_paths), chunk_size):
+        chunk = str_paths[i : i + chunk_size]
+        # "--" ends option parsing so a filename starting with "-" can't be read
+        # as an exiftool option.
+        cmd = ["exiftool", "-j", "-n", "-fast2", *date_tags, "--", *chunk]
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=timeout
+            )
+            data = json.loads(proc.stdout) if proc.stdout.strip() else []
+        except FileNotFoundError:
+            console.print(
+                "[bold yellow]WARNING[/] exiftool not found; using file mtime for "
+                "all capture dates."
+            )
+            return results  # empty -> everything falls back to mtime
+        except subprocess.TimeoutExpired:
+            console.print(
+                f"[bold yellow]WARNING[/] exiftool timed out on a chunk of "
+                f"{len(chunk)} files; using mtime for those."
+            )
+            data = []
+        except (json.JSONDecodeError, OSError) as e:
+            console.print(
+                f"[bold yellow]WARNING[/] exiftool read problem ({e}); "
+                "using mtime for affected files."
+            )
+            data = []
+
+        for entry in data:
+            source_file = entry.get("SourceFile")
+            if source_file is None:
+                continue
+            date_str = (
+                entry.get("DateTimeOriginal")
+                or entry.get("CreateDate")
+                or entry.get("QuickTime:CreateDate")
+                or entry.get("MediaCreateDate")
+            )
+            results[source_file] = date_str
+
+    return results
+
+
+def parse_exif_datetime(date_str):
+    """
+    Parse an EXIF/QuickTime date string into (year, month) strings, or None.
+    Accepts both '2025:03:22 10:11:12' and '2025-03-22T10:11:12Z' shapes.
+    """
+    if not date_str or not isinstance(date_str, str):
+        return None
+    cleaned = date_str.strip().replace("-", ":").replace("T", " ")
+    parts = cleaned.split()
+    if not parts:
+        return None
+    date_part = parts[0].split(":")
+    if len(date_part) < 2:
+        return None
+    return date_part[0], date_part[1]
+
+
+def valid_year_month(year, month):
+    """True only for a plausible calendar year/month (guards against 0000:00, 13, etc.)."""
     try:
-        with exiftool.ExifTool() as et:
-            metadata = et.execute_json("-j", "-n", str(image_path))[0]
-    except Exception as e:
-        console.print(
-            f"[bold red]ERROR[/] Failed to read metadata from {image_path.name}: {str(e)}"
-        )
-        # Fallback: if we can't read metadata, use current date
-        now = datetime.datetime.now()
-        return now.strftime("%Y"), now.strftime("%m")
+        y = int(year)
+        m = int(month)
+    except (TypeError, ValueError):
+        return False
+    current_year = datetime.datetime.now().year
+    if not (1970 <= y <= current_year + 1):
+        return False
+    if not (1 <= m <= 12):
+        return False
+    return True
 
-    # Look for a known date key
-    date_str = None
-    for key in metadata_keys:
-        if key in metadata:
-            date_str = metadata[key]
-            break
 
-    if not date_str:
-        # Fallback: if we can't find any date in metadata, use current date
-        now = datetime.datetime.now()
-        return now.strftime("%Y"), now.strftime("%m")
-
-    # date_str might be in format '2025:03:22 10:11:12' or '2025-03-22T10:11:12Z'
-    # We just need year, month. We'll do a parse approach:
-    date_str_clean = date_str.replace("-", ":").replace("T", " ")
-    # We expect something like 'YYYY:MM:DD HH:MM:SS' now
-    parts = date_str_clean.split()
-    date_part = parts[0].split(":")  # [YYYY, MM, DD]
-
-    if len(date_part) >= 2:
-        year = date_part[0]
-        month = date_part[1]
+def date_from_mtime(path):
+    """Return (year, month) from the file's mtime if plausible, else None."""
+    try:
+        ts = Path(path).stat().st_mtime
+    except OSError:
+        return None
+    dt = datetime.datetime.fromtimestamp(ts)
+    year, month = dt.strftime("%Y"), dt.strftime("%m")
+    if valid_year_month(year, month):
         return year, month
-    else:
-        # Fallback if unexpected format
-        now = datetime.datetime.now()
-        return now.strftime("%Y"), now.strftime("%m")
+    return None
+
+
+def resolve_capture_date(path, exif_date_str):
+    """
+    Decide where a file should be filed by capture date.
+    Returns (year, month, source) where source is one of:
+      "exif"    - a valid date came from metadata
+      "mtime"   - metadata was missing/invalid, used the file's modification time
+      "unknown" - no trustworthy date at all (caller routes to Unknown-Date/)
+    For "unknown", year and month are None.
+    """
+    parsed = parse_exif_datetime(exif_date_str)
+    if parsed and valid_year_month(*parsed):
+        return parsed[0], parsed[1], "exif"
+
+    from_mtime = date_from_mtime(path)
+    if from_mtime:
+        return from_mtime[0], from_mtime[1], "mtime"
+
+    return None, None, "unknown"
+
+
+def get_exif_date(path):
+    """
+    Convenience single-file capture-date lookup.
+    Returns (year, month, source) - see resolve_capture_date.
+    """
+    path = Path(path)
+    dates = read_exif_dates([path])
+    return resolve_capture_date(path, dates.get(str(path)))
+
+
+def destination_folder_name(year, month, source):
+    """Map a resolved capture date to the folder name to file the item under."""
+    if source == "unknown" or year is None or month is None:
+        return UNKNOWN_DATE_FOLDER
+    return f"{year}.{month}"
 
 
 # -----------------------------------------
-# 2. File Organization Functions
+# 2. Integrity helpers (hashing / comparison / atomic copy)
 # -----------------------------------------
 
 
-def calculate_file_checksum(file_path, algorithm="md5", buffer_size=65536):
-    """
-    Calculate a file's checksum using the specified algorithm.
-    """
+def calculate_file_checksum(file_path, algorithm=HASH_ALGORITHM, buffer_size=HASH_BUFFER):
+    """Calculate a file's checksum. Returns hex digest, or None on read error."""
     if algorithm == "md5":
         hash_obj = hashlib.md5()
     elif algorithm == "sha256":
@@ -145,7 +262,7 @@ def calculate_file_checksum(file_path, algorithm="md5", buffer_size=65536):
                     break
                 hash_obj.update(data)
         return hash_obj.hexdigest()
-    except Exception as e:
+    except OSError as e:
         console.print(
             f"[bold red]ERROR[/] Failed to calculate checksum for {file_path}: {str(e)}"
         )
@@ -154,284 +271,375 @@ def calculate_file_checksum(file_path, algorithm="md5", buffer_size=65536):
 
 def files_are_identical(src_path, dest_path):
     """
-    Compare two files using size and modification time to determine if they're identical.
-    For photo imports, this is much faster than checksums and sufficient for duplicate detection.
+    True only if dest exists and is byte-for-byte identical to src.
+    Fail-closed: a size mismatch returns False fast; if sizes match we compare
+    real checksums (never mtime), and any read failure returns False so we never
+    treat an unverifiable file as 'already imported'.
     """
+    src_path = Path(src_path)
+    dest_path = Path(dest_path)
     if not dest_path.exists():
         return False
 
-    src_stat = src_path.stat()
-    dest_stat = dest_path.stat()
-
-    # Compare file sizes first (fastest check)
-    if src_stat.st_size != dest_stat.st_size:
+    try:
+        if src_path.stat().st_size != dest_path.stat().st_size:
+            return False
+    except OSError:
         return False
 
-    # Compare modification times (very fast and reliable for photo imports)
-    # Allow 2 second tolerance for filesystem timestamp precision differences
-    time_diff = abs(src_stat.st_mtime - dest_stat.st_mtime)
-    if time_diff > 2:
+    src_hash = calculate_file_checksum(src_path)
+    dest_hash = calculate_file_checksum(dest_path)
+    if src_hash is None or dest_hash is None:
         return False
-
-    # If size and mtime match, assume files are identical
-    # This is safe for photo imports where we're copying from SD cards
-    return True
+    return src_hash == dest_hash
 
 
-def build_destination_folder(root_folder, year, month):
+def copy_with_verification(src_file, dest_file, verify=True):
     """
-    Create and return a path like /root_folder/2025.03
-    Returns Path object or raises an exception if folder cannot be created
+    Copy src_file -> dest_file atomically and verified.
+
+    Writes to a temporary '.part' file in the destination directory, fsyncs it,
+    checks size (always) and checksum (when verify=True), then os.replace()s it
+    into place - which is atomic on the same filesystem. On ANY failure or
+    interruption the temp file is removed, so a partial/corrupt file is never left
+    at the real destination path (where a later rsync could propagate it).
+
+    Raises OSError on copy failure or ValueError on a verification mismatch.
     """
-    folder_name = f"{year}.{month}"
+    src_file = Path(src_file)
+    dest_file = Path(dest_file)
+    tmp = dest_file.with_name(
+        f"{dest_file.name}.part.{os.getpid()}.{threading.get_ident()}"
+    )
+
+    try:
+        # Stream the copy once, hashing the SOURCE as we read it, so verification
+        # doesn't have to read the source a second time (only the destination).
+        src_hash_obj = hashlib.new(HASH_ALGORITHM) if verify else None
+        with open(src_file, "rb") as fsrc, open(tmp, "wb") as fdst:
+            while True:
+                chunk = fsrc.read(HASH_BUFFER)
+                if not chunk:
+                    break
+                if src_hash_obj is not None:
+                    src_hash_obj.update(chunk)
+                fdst.write(chunk)
+            fdst.flush()
+            os.fsync(fdst.fileno())
+
+        # Preserve metadata (mtime/permissions) like shutil.copy2 did - but
+        # best-effort: some destinations (exFAT/SMB) reject chmod/utime, and a
+        # byte-verified copy must not be thrown away just because metadata
+        # couldn't be applied.
+        try:
+            shutil.copystat(str(src_file), str(tmp))
+        except OSError:
+            pass
+
+        # Size check is cheap and always on.
+        if tmp.stat().st_size != src_file.stat().st_size:
+            raise ValueError(f"size mismatch after copy: {dest_file.name}")
+
+        if verify:
+            # Re-read the destination from disk and compare to the source hash
+            # computed during the copy above.
+            tmp_hash = calculate_file_checksum(tmp)
+            if tmp_hash is None or tmp_hash != src_hash_obj.hexdigest():
+                raise ValueError(f"checksum mismatch after copy: {dest_file.name}")
+
+        os.replace(str(tmp), str(dest_file))  # atomic on same filesystem
+        return True
+    except BaseException:
+        # Clean up the partial temp file on error OR interrupt (Ctrl-C).
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+# -----------------------------------------
+# 3. File placement (conflict-safe, single-copy)
+# -----------------------------------------
+
+
+def build_destination_folder(root_folder, folder_name):
+    """
+    Create and return a path like /root_folder/2025.03 (or /root_folder/Unknown-Date).
+    Returns a Path or raises OSError if the folder cannot be created.
+    """
     dest_path = Path(root_folder) / folder_name
-
     try:
         dest_path.mkdir(parents=True, exist_ok=True)
         return dest_path
     except OSError as e:
-        if e.errno == 6:  # Device not configured
+        # Preserve the original errno so is_disconnect_error() still recognizes a
+        # mid-mkdir device yank downstream.
+        if is_disconnect_error(e):
             raise OSError(
-                f"Destination drive disconnected while creating folder {folder_name}"
-            )
+                e.errno,
+                f"Destination drive disconnected while creating folder {folder_name}",
+            ) from e
+        raise OSError(e.errno, f"Failed to create folder {dest_path}: {str(e)}") from e
+
+
+def _dest_lock(path_key):
+    """Return the lock guarding a specific final destination path (created lazily)."""
+    with _dest_locks_master:
+        lock = _dest_locks.get(path_key)
+        if lock is None:
+            lock = threading.Lock()
+            _dest_locks[path_key] = lock
+        return lock
+
+
+def resolve_destination(dest_folder, filename, src_file):
+    """
+    Decide the final path for src_file inside dest_folder WITHOUT ever overwriting
+    different content. Returns (final_path, action):
+      ("...", "skip") - an identical file already exists (nothing to do)
+      ("...", "copy") - copy here (either the plain name, or a __dupN name when the
+                        plain name is taken by genuinely different content)
+    Reflects the filesystem at call time; copy_one re-validates the chosen path
+    under that path's own lock before writing, so a concurrent claim is caught.
+    """
+    base = Path(dest_folder) / filename
+    if not base.exists():
+        return base, "copy"
+    if files_are_identical(src_file, base):
+        return base, "skip"
+
+    # Name is taken by different content -> find a free __dupN slot (or an
+    # existing __dupN that already matches us, e.g. a previous import of this dup).
+    stem, suffix = base.stem, base.suffix
+    n = 1
+    while True:
+        candidate = Path(dest_folder) / f"{stem}{CONFLICT_SUFFIX}{n}{suffix}"
+        if not candidate.exists():
+            return candidate, "copy"
+        if files_are_identical(src_file, candidate):
+            return candidate, "skip"
+        n += 1
+
+
+def copy_one(src_file, dest_folder, verify=True):
+    """
+    Copy a single file into dest_folder exactly once: conflict-safe, atomic, verified.
+    Returns (status, final_path) where status is "copied" or "skipped".
+    Raises on copy/verification failure (caller records it as failed).
+
+    Concurrency: the lock is keyed on the *resolved* destination path (which may be
+    a __dupN slot), not the source's base name, and the path is re-checked while
+    holding that lock. So two workers whose names land on the same final path -
+    including the case where one file's plain name equals another's __dup slot -
+    are serialized and can never overwrite each other. If the slot is taken by
+    different content between resolving and locking, we re-resolve to the next one.
+    """
+    src_file = Path(src_file)
+    dest_folder = Path(dest_folder)
+    while True:
+        final_path, action = resolve_destination(dest_folder, src_file.name, src_file)
+        if action == "skip":
+            return "skipped", final_path
+        with _dest_lock(str(final_path)):
+            # Re-validate under this exact path's lock (guards the gap between
+            # resolve_destination above and acquiring the lock).
+            if final_path.exists():
+                if files_are_identical(src_file, final_path):
+                    return "skipped", final_path
+                continue  # slot was just taken by different content -> next slot
+            copy_with_verification(src_file, final_path, verify=verify)
+            return "copied", final_path
+
+
+# -----------------------------------------
+# 4. Import planning (each physical file -> exactly one work item)
+# -----------------------------------------
+
+
+# Separators that introduce an "edited version" suffix on a base stem, e.g.
+# DSF7942-1, DSF7942_edit, "DSF7942 edited", DSF7942(1).
+EDIT_SEPARATORS = ("-", "_", " ", "(")
+
+
+def _group_key(stem_lower, media_stem_set):
+    """
+    Map a stem to the base stem of its "shot", so edited versions group with their
+    original. The base is the SHORTEST present media stem P such that stem == P or
+    stem starts with P followed by an edit separator. Pure string ops (no glob, so
+    metacharacters in names are safe) and O(len(stem)) with a set lookup (no O(n^2)).
+
+    Examples (media_stem_set = {"dsf7942"}):
+      "dsf7942"        -> "dsf7942"   (the original itself)
+      "dsf7942-hdr"    -> "dsf7942"   (edited version)
+      "dsf7942(1)"     -> "dsf7942"
+      "dsf7943"        -> "dsf7943"   (unrelated; no separator boundary)
+      "dsf79420"       -> "dsf79420"  ('0' is not a separator -> not grouped)
+    """
+    for i, ch in enumerate(stem_lower):
+        if ch in EDIT_SEPARATORS:
+            prefix = stem_lower[:i]
+            if prefix and prefix in media_stem_set:
+                return prefix  # left-to-right scan yields the shortest present base
+    return stem_lower
+
+
+def _pick_best_date(members):
+    """
+    From a group's primary media files [(path, kind, (y, m, source)), ...], pick the
+    capture date the whole group (original + edits + sidecars) should be filed under.
+    Prefer a photo over a video, and a real EXIF date over an mtime guess.
+    """
+    if not members:
+        return None
+
+    def rank(item):
+        _, kind, (_, _, source) = item
+        kind_rank = 0 if kind == "photo" else 1
+        source_rank = {"exif": 0, "mtime": 1, "unknown": 2}.get(source, 3)
+        return (kind_rank, source_rank)
+
+    return min(members, key=rank)[2]
+
+
+def _sidecar_stem_candidates(sidecar_path, media_exts):
+    """
+    Stems a sidecar might attach to. Handles both 'DSF1.xmp' (stem 'DSF1') and the
+    very common '<fullname>.xmp' convention 'DSF1.RAF.xmp' (stem 'DSF1.RAF'), where
+    we also try the inner stem 'DSF1' so the sidecar co-files with its RAW.
+    """
+    stems = [sidecar_path.stem.lower()]
+    inner = Path(sidecar_path.stem)
+    if inner.suffix.lower() in media_exts:
+        stems.append(inner.stem.lower())
+    return stems
+
+
+def build_import_plan(all_files, skip_mov, exif_dates):
+    """
+    Pure planning step (no IO writes): turn a flat file list into a deduped work
+    list where EACH physical file appears at most once.
+
+    Returns (work_items, other_items):
+      work_items: list of {"src": Path, "folder": str, "label": str, "source": str}
+      other_items: list of (Path, reason) for files we won't import
+
+    Files are grouped into "shots" by base stem (see _group_key): the original
+    (e.g. DSF7942.RAF/.JPG), its edited versions (DSF7942-1.JPG, DSF7942-HDR.heic,
+    "DSF7942 edited.jpg", DSF7942(1).png) and its sidecars (.xmp, ...) ALL go into
+    the SAME date folder - the one derived from the original's capture date. Each
+    file is a single work item (no companion is copied twice), so an edit is never
+    duplicated across folders and two work items never target the same source file.
+    """
+    photo_ext = {e.lower() for e in PHOTO_EXTENSIONS}
+    video_ext = {e.lower() for e in VIDEO_EXTENSIONS}
+    sidecar_ext = {e.lower() for e in SIDECAR_EXTENSIONS}
+    media_exts = photo_ext | video_ext
+
+    media_files = []  # (path, kind)
+    sidecar_files = []
+    other_items = []
+
+    for f in all_files:
+        if not f.is_file():
+            continue
+        # Skip macOS AppleDouble (._FOO -> here ".__FOO" for Fuji's "_FOO" originals),
+        # .DS_Store, and any other hidden/system dotfile. A real photo never starts
+        # with "." - without this, "._FOO.JPG" is mistaken for a JPEG, filed by mtime,
+        # and (on re-import) churns conflict-rename noise.
+        if f.name.startswith("."):
+            other_items.append((f, "hidden/system file"))
+            continue
+        ext = f.suffix.lower()
+        if ext in photo_ext:
+            media_files.append((f, "photo"))
+        elif ext in video_ext:
+            if skip_mov:
+                other_items.append((f, "video file (skip videos enabled)"))
+            else:
+                media_files.append((f, "video"))
+        elif ext in sidecar_ext:
+            sidecar_files.append(f)
         else:
-            raise OSError(f"Failed to create folder {dest_path}: {str(e)}")
-    except Exception as e:
-        raise Exception(f"Failed to create folder {dest_path}: {str(e)}")
+            other_items.append((f, "unsupported file type"))
+
+    # Per-directory set of media stems, used to detect edit-version base stems.
+    dir_media_stems = defaultdict(set)
+    for f, _ in media_files:
+        dir_media_stems[str(f.parent)].add(f.stem.lower())
+
+    # Assign each media file to its shot group, and collect the group's "primary"
+    # files (those whose stem IS the base) to derive the shot date from.
+    media_group = {}  # str(path) -> (dir, base_stem)
+    group_primaries = defaultdict(list)  # (dir, base_stem) -> [(path, kind, date)]
+    for f, kind in media_files:
+        parent = str(f.parent)
+        base = _group_key(f.stem.lower(), dir_media_stems[parent])
+        group = (parent, base)
+        media_group[str(f)] = group
+        if f.stem.lower() == base:  # this file is (one of) the original(s)
+            own_date = resolve_capture_date(f, exif_dates.get(str(f)))
+            group_primaries[group].append((f, kind, own_date))
+
+    # One date per shot, from its original.
+    group_date = {g: _pick_best_date(members) for g, members in group_primaries.items()}
+
+    work_items = []
+    for f, kind in media_files:
+        year, month, source = group_date[media_group[str(f)]]
+        work_items.append(
+            {
+                "src": f,
+                "folder": destination_folder_name(year, month, source),
+                "label": kind,
+                "source": source,
+            }
+        )
+
+    for sc in sidecar_files:
+        parent = str(sc.parent)
+        group = None
+        for key_stem in _sidecar_stem_candidates(sc, media_exts):
+            candidate = (parent, _group_key(key_stem, dir_media_stems[parent]))
+            if candidate in group_date:
+                group = candidate
+                break
+        if group is None:
+            # Orphan sidecar (no media in its shot here): file by its own mtime.
+            year, month, source = resolve_capture_date(sc, None)
+        else:
+            year, month, source = group_date[group]
+        work_items.append(
+            {
+                "src": sc,
+                "folder": destination_folder_name(year, month, source),
+                "label": "sidecar",
+                "source": source,
+            }
+        )
+
+    return work_items, other_items
 
 
-def move_file_and_sidecars(
-    src_file, dest_folder, sidecar_exts=None, verbose=False, progress=None, task_id=None
+# -----------------------------------------
+# 5. "Import from SD" Workflow
+# -----------------------------------------
+
+
+def import_from_sd(
+    sd_folder, ssd_root, skip_mov=False, verbose=False, max_workers=4, verify=True
 ):
     """
-    Copy the main file plus any sidecar files that share the same base name.
-    Also copies edited versions that follow patterns like basename-1.jpg, basename-HDR.heic, etc.
-    Returns tuple: (success, copied_sidecars_count, already_exists)
-    """
-    if sidecar_exts is None:
-        sidecar_exts = SIDECAR_EXTENSIONS
-
-    base_name = src_file.stem  # e.g. "DSCF001" from "DSCF001.RAF"
-    src_parent = src_file.parent
-
-    # Check if file already exists with same content
-    dest_file_path = dest_folder / src_file.name
-    if dest_file_path.exists():
-        if files_are_identical(src_file, dest_file_path):
-            if verbose:
-                console.print(
-                    f"  [yellow]SKIP[/] {src_file.name} (identical file already exists)"
-                )
-            return True, 0, True
-        else:
-            console.print(
-                f"  [bold yellow]WARNING[/] File with same name exists but content differs: {src_file.name}"
-            )
-
-    # Copy the main file
-    try:
-        shutil.copy2(str(src_file), str(dest_folder / src_file.name))
-        if verbose:
-            console.print(f"  [green]Copied[/] main file: {src_file.name}")
-    except OSError as e:
-        if e.errno == 6:  # Device not configured
-            console.print(
-                f"  [bold red]ERROR[/] Device disconnected while copying {src_file.name}"
-            )
-        else:
-            console.print(
-                f"  [bold red]ERROR[/] Failed to copy {src_file.name}: {str(e)}"
-            )
-        return False, 0, False
-
-    # Count copied sidecars for reporting
-    copied_sidecars = 0
-    # Track which sidecars have been copied to avoid duplicates
-    copied_sidecar_paths = set()
-
-    # Copy sidecar files - search in case-insensitive way
-    all_files_in_parent = list(src_parent.glob("*"))
-    base_name_lower = base_name.lower()
-
-    # Pattern matching for edited versions with suffixes
-    edited_versions_patterns = [
-        f"{base_name}-*.*",  # For patterns like DSF7942-1.JPG, DSF7942-HDR.HEIC
-        f"{base_name}_*.*",  # For patterns like DSF7942_1.JPG
-        f"{base_name} *.*",  # For patterns like "DSF7942 edited.JPG"
-        f"{base_name}(*)*.*",  # For patterns like DSF7942(1).JPG
-    ]
-
-    # First copy standard sidecars and same-stem photos
-    for file_path in all_files_in_parent:
-        if not file_path.is_file():
-            continue
-
-        # Check if this is a sidecar for our main file or a same-stem photo
-        if file_path.stem.lower() == base_name_lower and file_path != src_file:
-            extension = file_path.suffix.lower()
-
-            # Handle both sidecars and same-stem photos (e.g., RAW + JPG pairs from camera)
-            is_sidecar = extension in [ext.lower() for ext in sidecar_exts]
-            is_photo = extension in [ext.lower() for ext in PHOTO_EXTENSIONS]
-            is_video = extension in [ext.lower() for ext in VIDEO_EXTENSIONS]
-
-            if is_sidecar or is_photo or is_video:
-                # Skip if we've already copied this file (normalized path)
-                norm_path = str(file_path).lower()
-                if norm_path in copied_sidecar_paths:
-                    continue
-
-                # Check if file already exists with same content
-                dest_path = dest_folder / file_path.name
-                if dest_path.exists() and files_are_identical(file_path, dest_path):
-                    if verbose:
-                        if is_sidecar:
-                            console.print(
-                                f"  [yellow]SKIP[/] Sidecar {file_path.name} (identical file already exists)"
-                            )
-                        else:
-                            console.print(
-                                f"  [yellow]SKIP[/] Same-stem photo {file_path.name} (identical file already exists)"
-                            )
-                    continue
-
-                try:
-                    shutil.copy2(str(file_path), str(dest_folder / file_path.name))
-                    copied_sidecars += 1
-                    copied_sidecar_paths.add(norm_path)
-                    if verbose:
-                        if is_sidecar:
-                            console.print(
-                                f"  [green]Copied[/] sidecar: {file_path.name}"
-                            )
-                        else:
-                            console.print(
-                                f"  [green]Copied[/] same-stem photo: {file_path.name}"
-                            )
-                except OSError as e:
-                    if e.errno == 6:  # Device not configured
-                        console.print(
-                            f"  [bold red]ERROR[/] Device disconnected while copying {file_path.name}"
-                        )
-                        return False, copied_sidecars, False
-                    else:
-                        console.print(
-                            f"  [bold red]ERROR[/] Failed to copy {file_path.name}: {str(e)}"
-                        )
-
-    # Next, look for edited versions with suffixes
-    for pattern in edited_versions_patterns:
-        for edited_file in src_parent.glob(pattern):
-            if not edited_file.is_file() or edited_file == src_file:
-                continue
-
-            # Skip if we've already copied this file (normalized path)
-            norm_path = str(edited_file).lower()
-            if norm_path in copied_sidecar_paths:
-                continue
-
-            # For edited versions, we want to copy all image and video formats
-            extension = edited_file.suffix.lower()
-            if extension not in [
-                ext.lower() for ext in PHOTO_EXTENSIONS + VIDEO_EXTENSIONS
-            ]:
-                continue
-
-            # Check if edited version already exists with same content
-            edited_dest_path = dest_folder / edited_file.name
-            if edited_dest_path.exists() and files_are_identical(
-                edited_file, edited_dest_path
-            ):
-                if verbose:
-                    console.print(
-                        f"  [yellow]SKIP[/] Edited version {edited_file.name} (identical file already exists)"
-                    )
-                continue
-
-            try:
-                shutil.copy2(str(edited_file), str(dest_folder / edited_file.name))
-                copied_sidecars += 1
-                copied_sidecar_paths.add(norm_path)
-                if verbose:
-                    console.print(
-                        f"  [green]Copied[/] edited version: {edited_file.name}"
-                    )
-            except OSError as e:
-                if e.errno == 6:  # Device not configured
-                    console.print(
-                        f"  [bold red]ERROR[/] Device disconnected while copying edited version {edited_file.name}"
-                    )
-                    return False, copied_sidecars, False
-                else:
-                    console.print(
-                        f"  [bold red]ERROR[/] Failed to copy edited version {edited_file.name}: {str(e)}"
-                    )
-
-    # Also try direct matching with common patterns for standard sidecars
-    for ext in sidecar_exts:
-        # Try both lower and upper case versions of the extension
-        for test_ext in [ext.lower(), ext.upper()]:
-            sidecar_path = src_parent / f"{base_name}{test_ext}"
-            # Skip if we've already copied this file (normalized path)
-            norm_path = str(sidecar_path).lower()
-            if norm_path in copied_sidecar_paths:
-                continue
-
-            if sidecar_path.exists() and sidecar_path != src_file:
-                # Check if sidecar already exists with same content
-                sidecar_dest_path = dest_folder / sidecar_path.name
-                if sidecar_dest_path.exists() and files_are_identical(
-                    sidecar_path, sidecar_dest_path
-                ):
-                    if verbose:
-                        console.print(
-                            f"  [yellow]SKIP[/] Sidecar {sidecar_path.name} (identical file already exists)"
-                        )
-                    continue
-
-                try:
-                    shutil.copy2(
-                        str(sidecar_path), str(dest_folder / sidecar_path.name)
-                    )
-                    copied_sidecars += 1
-                    copied_sidecar_paths.add(norm_path)
-                    if verbose:
-                        console.print(
-                            f"  [green]Copied[/] sidecar: {sidecar_path.name}"
-                        )
-                except OSError as e:
-                    if e.errno == 6:  # Device not configured
-                        console.print(
-                            f"  [bold red]ERROR[/] Device disconnected while copying sidecar {sidecar_path.name}"
-                        )
-                        return False, copied_sidecars, False
-                    else:
-                        console.print(
-                            f"  [bold red]ERROR[/] Failed to copy sidecar {sidecar_path.name}: {str(e)}"
-                        )
-
-    if progress and task_id:
-        progress.update(task_id, advance=1)
-
-    return True, copied_sidecars, False
-
-
-# -----------------------------------------
-# 3. "Import from SD" Workflow
-# -----------------------------------------
-
-
-def import_from_sd(sd_folder, ssd_root, skip_mov=False, verbose=False, max_workers=4):
-    """
-    Organize photos by YYYY.MM in ssd_root from sd_folder.
-    Recursively scans all subdirectories.
-    Optionally skip video files.
-    Uses parallel processing for faster copying.
+    Organize files by YYYY.MM in ssd_root from sd_folder (recursively).
+    Copies (never moves) the SD card; each file is copied exactly once, atomically,
+    verified by checksum, and never overwrites differing content. Optionally skips
+    videos. Uses parallel workers for the copy phase.
     """
     sd_folder = Path(sd_folder)
     ssd_root = Path(ssd_root)
 
-    # Check if source and destination are available
+    # Validate source and destination.
     if not sd_folder.is_dir():
         console.print(
             f"\n[bold red]ERROR[/] SD folder '{sd_folder}' does not exist or is not accessible.\n"
@@ -442,7 +650,7 @@ def import_from_sd(sd_folder, ssd_root, skip_mov=False, verbose=False, max_worke
         try:
             ssd_root.mkdir(parents=True, exist_ok=True)
             console.print(f"\n[blue]INFO[/] Created destination folder: {ssd_root}")
-        except Exception as e:
+        except OSError as e:
             console.print(
                 f"\n[bold red]ERROR[/] Cannot create destination folder '{ssd_root}': {str(e)}\n"
             )
@@ -454,65 +662,74 @@ def import_from_sd(sd_folder, ssd_root, skip_mov=False, verbose=False, max_worke
         )
         return
 
-    # Use try-except for the initial file scan
+    # Reset per-destination locks for this run.
+    with _dest_locks_master:
+        _dest_locks.clear()
+
+    # Scan the card.
     try:
-        console.print("\n")  # Add spacing before scan message
+        console.print("\n")
         console.print(
             Panel(
                 "[blue]Scanning SD card for files...[/]", expand=False, padding=(1, 2)
             )
         )
-        # Use rglob to recursively search all subdirectories
-        all_files = list(sd_folder.rglob("*"))
-        console.print(f"[green]Found {len(all_files)} total items[/]")
-        console.print("\n")  # Add spacing after scan results
+        all_files = [p for p in sd_folder.rglob("*") if p.is_file()]
+        console.print(f"[green]Found {len(all_files)} files[/]")
+        console.print("\n")
     except OSError as e:
         console.print(f"\n[bold red]ERROR[/] Failed to scan SD card: {str(e)}")
-        if e.errno == 6:  # Device not configured
+        if is_disconnect_error(e):
             console.print("[bold red]ERROR[/] The SD card appears to be disconnected.")
         return
 
-    # Identify main files to process - photos and optionally videos
-    main_extensions = PHOTO_EXTENSIONS.copy()
-    if not skip_mov:
-        main_extensions.extend(VIDEO_EXTENSIONS)
-
-    # Get all file extensions in lowercase for case-insensitive comparison
-    main_extensions_lower = [ext.lower() for ext in main_extensions]
-
-    # Filter main files to process
-    files = [
+    # Read capture dates in one batched exiftool pass, then plan the work.
+    media_paths = [
         f
         for f in all_files
-        if f.is_file() and f.suffix.lower() in main_extensions_lower
+        if not f.name.startswith(".")
+        and f.suffix.lower() in {e.lower() for e in PHOTO_EXTENSIONS + VIDEO_EXTENSIONS}
     ]
-
-    # Count metrics
-    total_files = len(files)
-    # Using thread-safe counters
-    lock = threading.Lock()
-    metrics = {
-        "processed_files": 0,
-        "copied_files": 0,
-        "copied_sidecars": 0,
-        "skipped_files": 0,
-        "skipped_existing": 0,
-        "failed_files": 0,
-    }
-
-    # Lists to track files that were skipped or failed
-    skipped_files_list = []
-    skipped_existing_list = []
-    failed_files_list = []
-
     console.print(
         Panel(
-            f"[blue]Starting parallel import of [bold]{total_files}[/] main files from [bold]{sd_folder}[/][/]",
+            f"[blue]Reading capture dates for [bold]{len(media_paths)}[/] media files...[/]",
             expand=False,
             padding=(1, 2),
         )
     )
-    console.print("\n")  # Add spacing after import start panel
+    exif_dates = read_exif_dates(media_paths)
+    work_items, other_items = build_import_plan(all_files, skip_mov, exif_dates)
+
+    total_files = len(work_items)
+
+    # Thread-safe metrics.
+    lock = threading.Lock()
+    metrics = {
+        "processed": 0,
+        "copied": 0,
+        "skipped_existing": 0,
+        "failed": 0,
+        "renamed": 0,
+        "sidecars_copied": 0,
+        "by_exif": 0,
+        "by_mtime": 0,
+        "unknown_date": 0,
+    }
+    skipped_existing_list = []
+    failed_files_list = []
+    renamed_list = []
+    unknown_date_list = []
+    mtime_list = []
+
+    console.print(
+        Panel(
+            f"[blue]Starting parallel import of [bold]{total_files}[/] files "
+            f"from [bold]{sd_folder}[/][/]",
+            expand=False,
+            padding=(1, 2),
+        )
+    )
+    console.print("\n")
 
     with Progress(
         SpinnerColumn(),
@@ -526,233 +743,313 @@ def import_from_sd(sd_folder, ssd_root, skip_mov=False, verbose=False, max_worke
 
         task_id = progress.add_task("[green]Importing files...", total=total_files)
 
-        def process_file(file_item):
-            nonlocal metrics, skipped_files_list, skipped_existing_list, failed_files_list
-
-            # Check if we should skip this file
-            if not file_item.is_file():
-                if verbose:
-                    console.print(f"[yellow]SKIP[/] {file_item.name} (not a file)")
-                with lock:
-                    metrics["skipped_files"] += 1
-                    skipped_files_list.append((str(file_item), "not a file"))
-                progress.update(task_id, advance=1)
-                return
-
-            # Skip videos if requested
-            if skip_mov and file_item.suffix.lower() in [
-                ext.lower() for ext in VIDEO_EXTENSIONS
-            ]:
-                if verbose:
-                    console.print(f"[yellow]SKIP[/] {file_item.name} (video file)")
-                with lock:
-                    metrics["skipped_files"] += 1
-                    skipped_files_list.append((str(file_item), "video file"))
-                progress.update(task_id, advance=1)
-                return
-
-            if verbose:
-                with lock:
-                    console.print(
-                        f"[blue]Processing[/] {file_item.name} ({metrics['processed_files'] + 1}/{total_files})"
-                    )
-
+        def process_item(item):
+            src = item["src"]
             try:
-                # Get date from EXIF
-                year, month = get_exif_date(file_item)
-
-                # Build destination folder
-                dest_folder = build_destination_folder(ssd_root, year, month)
-
+                dest_folder = build_destination_folder(ssd_root, item["folder"])
                 if verbose:
-                    console.print(f"  -> Copying to {dest_folder}")
+                    console.print(f"[blue]Processing[/] {src.name} -> {dest_folder}")
 
-                # Copy file + sidecars and count the sidecars
-                success, sidecar_count, already_exists = move_file_and_sidecars(
-                    file_item,
-                    dest_folder,
-                    SIDECAR_EXTENSIONS,
-                    verbose=verbose,
-                    progress=progress,
-                    task_id=task_id,
-                )
+                status, final_path = copy_one(src, dest_folder, verify=verify)
 
                 with lock:
-                    metrics["processed_files"] += 1
-                    if already_exists:
+                    metrics["processed"] += 1
+                    if status == "skipped":
                         metrics["skipped_existing"] += 1
-                        skipped_existing_list.append(str(file_item))
-                        if not verbose:
-                            progress.update(task_id, advance=1)
-                    elif success:
-                        metrics["copied_files"] += 1
-                        metrics["copied_sidecars"] += sidecar_count
-                        if not verbose:
-                            progress.update(task_id, advance=1)
-                    else:
-                        metrics["failed_files"] += 1
-                        failed_files_list.append((str(file_item), "copy failed"))
-                        console.print(
-                            f"[bold yellow]WARNING[/] Failed to copy {file_item.name} - device may be disconnected"
-                        )
-                        if not verbose:
-                            progress.update(task_id, advance=1)
+                        skipped_existing_list.append(str(src))
+                    else:  # copied
+                        metrics["copied"] += 1
+                        if item["label"] == "sidecar":
+                            metrics["sidecars_copied"] += 1
+                        if final_path.name != src.name:
+                            metrics["renamed"] += 1
+                            renamed_list.append((str(src), str(final_path)))
+                        # Date-provenance reflects only what was actually filed now,
+                        # so a re-import that skips everything reports zeros here.
+                        if item["source"] == "exif":
+                            metrics["by_exif"] += 1
+                        elif item["source"] == "mtime":
+                            metrics["by_mtime"] += 1
+                            mtime_list.append((str(src), str(final_path)))
+                        else:
+                            metrics["unknown_date"] += 1
+                            unknown_date_list.append(str(src))
+                        if verbose:
+                            console.print(
+                                f"  [green]Copied[/] {src.name} -> {final_path.name}"
+                            )
             except Exception as e:
                 with lock:
-                    metrics["failed_files"] += 1
-                    failed_files_list.append((str(file_item), str(e)))
+                    metrics["processed"] += 1
+                    metrics["failed"] += 1
+                    failed_files_list.append((str(src), str(e)))
+                if is_disconnect_error(e):
                     console.print(
-                        f"[bold red]ERROR[/] Failed to process {file_item.name}: {str(e)}"
+                        f"[bold red]ERROR[/] Device disconnected while copying {src.name}"
                     )
+                else:
+                    console.print(
+                        f"[bold red]ERROR[/] Failed to copy {src.name}: {str(e)}"
+                    )
+            finally:
+                # Exactly one advance per work item, on every outcome.
                 progress.update(task_id, advance=1)
 
-        # Use ThreadPoolExecutor for parallel copying
-        # ThreadPoolExecutor is better than ProcessPoolExecutor for I/O bound operations
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-            # Submit all files to the executor
-            futures = [executor.submit(process_file, file_item) for file_item in files]
-
-            # Wait for all futures to complete
+            futures = [executor.submit(process_item, it) for it in work_items]
             concurrent.futures.wait(futures)
-
-            # Check if any exception was raised
             for future in futures:
                 if future.exception() is not None:
                     console.print(
                         f"[bold red]ERROR[/] Task failed: {future.exception()}"
                     )
 
-    # Print summary as a table
+    _print_import_summary(
+        ssd_root,
+        metrics,
+        other_items,
+        skipped_existing_list,
+        failed_files_list,
+        renamed_list,
+        unknown_date_list,
+        mtime_list,
+    )
+    return metrics
+
+
+def _print_import_summary(
+    ssd_root,
+    metrics,
+    other_items,
+    skipped_existing_list,
+    failed_files_list,
+    renamed_list,
+    unknown_date_list,
+    mtime_list,
+):
+    """Render the post-import report (summary + detail tables)."""
     table = Table(title="Import Summary")
     table.add_column("Metric", style="cyan")
     table.add_column("Count", style="green")
 
-    table.add_row("Total main files processed", str(metrics["processed_files"]))
-    table.add_row("Files copied", str(metrics["copied_files"]))
-    table.add_row("Files skipped (already exist)", str(metrics["skipped_existing"]))
-    table.add_row("Sidecar files copied", str(metrics["copied_sidecars"]))
-    table.add_row("Items skipped (other reasons)", str(metrics["skipped_files"]))
-    table.add_row("Items failed", str(metrics["failed_files"]))
+    table.add_row("Files processed", str(metrics["processed"]))
+    table.add_row("Files copied", str(metrics["copied"]))
+    table.add_row("  of which sidecars", str(metrics["sidecars_copied"]))
+    table.add_row(
+        "  conflict-renamed (__dup)", str(metrics["renamed"])
+    )
+    table.add_row("Skipped (already present)", str(metrics["skipped_existing"]))
+    table.add_row("Failed", str(metrics["failed"]))
+    table.add_row("Other files ignored", str(len(other_items)))
+    table.add_row("Filed by EXIF date", str(metrics["by_exif"]))
+    table.add_row("Filed by mtime (no EXIF)", str(metrics["by_mtime"]))
+    table.add_row(f"Filed under {UNKNOWN_DATE_FOLDER}", str(metrics["unknown_date"]))
     table.add_row("Destination root", str(ssd_root))
 
     console.print(Panel.fit(table, title="[bold green]IMPORT COMPLETE[/]"))
 
-    # Always log files that were skipped or failed, regardless of verbose setting
-    if skipped_files_list:
-        skip_table = Table(title=f"Skipped Files ({len(skipped_files_list)})")
-        skip_table.add_column("File", style="yellow")
-        skip_table.add_column("Reason", style="cyan")
+    max_display = 50
 
-        # Limit the output to avoid overwhelming the console
-        max_display = 50
-        for file_path, reason in skipped_files_list[:max_display]:
-            skip_table.add_row(file_path, reason)
+    def _detail_table(title, columns, rows, style="yellow"):
+        if not rows:
+            return
+        t = Table(title=f"{title} ({len(rows)})")
+        for col in columns:
+            t.add_column(col, style=style)
+        for row in rows[:max_display]:
+            t.add_row(*row)
+        if len(rows) > max_display:
+            t.add_row(*(["..."] + [""] * (len(columns) - 1)))
+        console.print(t)
 
-        if len(skipped_files_list) > max_display:
-            skip_table.add_row(
-                f"... and {len(skipped_files_list) - max_display} more", ""
-            )
+    # Conflicts renamed: important - same name, different content was preserved.
+    _detail_table(
+        "Conflicts kept as __dup (different content, same name)",
+        ["Source", "Saved as"],
+        renamed_list,
+        style="magenta",
+    )
+    # Files we could not date from EXIF and routed to Unknown-Date/ - user should review.
+    _detail_table(
+        f"Routed to {UNKNOWN_DATE_FOLDER} (no usable date)",
+        ["File"],
+        [[p] for p in unknown_date_list],
+    )
+    _detail_table(
+        "Filed by mtime (EXIF date missing/invalid)",
+        ["Source", "Saved as"],
+        mtime_list,
+    )
+    _detail_table(
+        "Failed files",
+        ["File", "Error"],
+        failed_files_list,
+        style="red",
+    )
 
-        console.print(skip_table)
 
-    if skipped_existing_list:
-        existing_table = Table(
-            title=f"Files Already Existing ({len(skipped_existing_list)})"
+# -----------------------------------------
+# 6. "Rsync" Workflow
+# -----------------------------------------
+
+
+def _video_exclude_patterns():
+    """
+    rsync --exclude patterns that match every video extension case-insensitively.
+    rsync filters are case-sensitive, so '.mov' becomes '*.[Mm][Oo][Vv]' to catch
+    both the lowercase and the (camera-typical) uppercase forms.
+    """
+    patterns = []
+    for ext in VIDEO_EXTENSIONS:
+        chars = ext.lstrip(".")
+        cls = "".join(
+            f"[{c.lower()}{c.upper()}]" if c.isalpha() else c for c in chars
         )
-        existing_table.add_column("File", style="yellow")
-
-        # Limit the output to avoid overwhelming the console
-        max_display = 50
-        for file_path in skipped_existing_list[:max_display]:
-            existing_table.add_row(file_path)
-
-        if len(skipped_existing_list) > max_display:
-            existing_table.add_row(
-                f"... and {len(skipped_existing_list) - max_display} more"
-            )
-
-        console.print(existing_table)
-
-    if failed_files_list:
-        failed_table = Table(title=f"Failed Files ({len(failed_files_list)})")
-        failed_table.add_column("File", style="red")
-        failed_table.add_column("Error", style="red")
-
-        # Limit the output to avoid overwhelming the console
-        max_display = 50
-        for file_path, error in failed_files_list[:max_display]:
-            failed_table.add_row(file_path, error)
-
-        if len(failed_files_list) > max_display:
-            failed_table.add_row(
-                f"... and {len(failed_files_list) - max_display} more", ""
-            )
-
-        console.print(failed_table)
+        patterns.append(f"--exclude=*.{cls}")
+    return patterns
 
 
-# -----------------------------------------
-# 4. "Rsync" Workflow
-# -----------------------------------------
+def _parse_rsync_dry_run(stdout):
+    """From an itemized dry-run, return (deletions, changes) line lists."""
+    deletions = []
+    changes = []
+    for line in stdout.splitlines():
+        if line.startswith("*deleting"):
+            deletions.append(line)
+        elif line and not line.startswith(("sending", "sent ", "total ", "cannot")):
+            changes.append(line)
+    return deletions, changes
 
 
-def rsync_folders(source, destination, exclude_mov=False, do_delete=False):
+def rsync_folders(
+    source,
+    destination,
+    exclude_mov=False,
+    do_delete=False,
+    use_checksum=False,
+    assume_yes=False,
+):
     """
-    Construct and run an rsync command with the chosen options.
+    Run rsync with guardrails. Validates that source/destination exist (and that
+    source is non-empty before a --delete), previews any deletions via --dry-run
+    and requires confirmation before destructive runs, excludes ALL video formats
+    (case-insensitively) when asked, and can use --checksum for content-based sync.
     """
-    rsync_cmd = [
-        "rsync",
-        "-avh",  # archive, verbose, human-readable
-        f"{source}/",  # ensure trailing slash for source
-        f"{destination}/",
-    ]
+    source = Path(source)
+    destination = Path(destination)
 
-    if exclude_mov:
-        rsync_cmd.insert(2, "--exclude=*.mov")
+    if not source.is_dir():
+        console.print(
+            f"\n[bold red]ERROR[/] Source '{source}' does not exist or is not a directory. Aborting.\n"
+        )
+        return
 
-    if do_delete:
-        rsync_cmd.insert(2, "--delete")
+    try:
+        source_empty = not any(source.iterdir())
+    except OSError as e:
+        console.print(f"\n[bold red]ERROR[/] Cannot read source '{source}': {str(e)}\n")
+        return
 
-    console.print(Panel(f"[blue]Running:[/] {' '.join(rsync_cmd)}", expand=False))
-
-    with console.status("[bold green]Running rsync...", spinner="dots"):
+    if not destination.exists():
         try:
-            result = subprocess.run(
-                rsync_cmd, check=True, capture_output=True, text=True
+            destination.mkdir(parents=True, exist_ok=True)
+            console.print(f"[blue]INFO[/] Created destination folder: {destination}")
+        except OSError as e:
+            console.print(
+                f"\n[bold red]ERROR[/] Cannot create destination '{destination}': {str(e)}\n"
             )
-            console.print("[bold green]Rsync completed successfully![/]")
+            return
+    if not destination.is_dir():
+        console.print(
+            f"\n[bold red]ERROR[/] Destination '{destination}' is not a directory. Aborting.\n"
+        )
+        return
 
-            # Parse rsync output for summary
-            output_lines = result.stdout.strip().split("\n")
-            if output_lines:
-                summary_line = (
-                    output_lines[-1] if output_lines[-1].startswith("sent") else None
-                )
-                if summary_line:
-                    console.print(f"[green]{summary_line}[/]")
+    # The dangerous combination: --delete with an empty/unmounted source would
+    # mirror "nothing" and wipe the destination. Refuse outright.
+    if do_delete and source_empty:
+        console.print(
+            "\n[bold red]ABORT[/] Source is empty while [bold]--delete[/] is requested. "
+            "This would DELETE the entire destination. Refusing.\n"
+            "[yellow]Is the source drive actually mounted?[/]\n"
+        )
+        return
 
+    base_cmd = ["rsync", "-ah"]
+    if use_checksum:
+        base_cmd.append("--checksum")
+    if exclude_mov:
+        base_cmd.extend(_video_exclude_patterns())
+    if do_delete:
+        base_cmd.append("--delete")
+
+    src_arg = f"{source}/"
+    dst_arg = f"{destination}/"
+
+    # Always preview a destructive sync before running it for real.
+    if do_delete:
+        dry_cmd = base_cmd + ["--dry-run", "-i", "--", src_arg, dst_arg]
+        console.print(
+            Panel(f"[blue]Dry-run preview:[/] {' '.join(dry_cmd)}", expand=False)
+        )
+        try:
+            dry = subprocess.run(dry_cmd, capture_output=True, text=True, check=True)
         except subprocess.CalledProcessError as e:
-            console.print(f"[bold red]ERROR[/] rsync failed with code {e.returncode}.")
+            console.print(
+                f"[bold red]ERROR[/] rsync dry-run failed with code {e.returncode}."
+            )
             if e.stderr:
                 console.print(f"[red]{e.stderr}[/]")
+            return
+
+        deletions, changes = _parse_rsync_dry_run(dry.stdout)
+        console.print(
+            f"[yellow]Dry-run:[/] {len(changes)} file(s) would change, "
+            f"[bold red]{len(deletions)} would be DELETED[/] from the destination."
+        )
+        for line in deletions[:50]:
+            console.print(f"  [red]{line}[/]")
+        if len(deletions) > 50:
+            console.print(f"  [red]... and {len(deletions) - 50} more deletions[/]")
+
+        if not assume_yes:
+            confirm = inquirer.prompt(
+                [
+                    inquirer.Confirm(
+                        "go",
+                        message=f"Proceed and DELETE {len(deletions)} file(s) from the destination?",
+                        default=False,
+                    )
+                ]
+            )
+            if not confirm or not confirm.get("go"):
+                console.print("[blue]INFO[/] Sync cancelled by user.")
+                return
+
+    real_cmd = base_cmd + ["--info=progress2", "--", src_arg, dst_arg]
+    console.print(Panel(f"[blue]Running:[/] {' '.join(real_cmd)}", expand=False))
+    try:
+        # No capture_output: let rsync stream its live progress to the terminal.
+        subprocess.run(real_cmd, check=True)
+        console.print("[bold green]Rsync completed successfully![/]")
+    except subprocess.CalledProcessError as e:
+        console.print(f"[bold red]ERROR[/] rsync failed with code {e.returncode}.")
 
 
 # -----------------------------------------
-# 5. Main Interactive CLI with python-inquirer
+# 7. Main Interactive CLI with python-inquirer
 # -----------------------------------------
 
 
 def main_menu():
-    """
-    Show the main menu (Import from SD, Sync, Quit).
-    """
-    console.print("\n")  # Add extra blank line for spacing
+    """Show the main menu (Import from SD, Sync, Quit)."""
+    console.print("\n")
     console.print(
         Panel.fit(
             "[cyan bold]Photo Management Tool[/]", subtitle="v1.0", padding=(1, 2)
         )
     )
-    console.print("\n")  # Add extra blank line for spacing
+    console.print("\n")
 
     questions = [
         inquirer.List(
@@ -762,14 +1059,12 @@ def main_menu():
         )
     ]
     answers = inquirer.prompt(questions)
-    return answers["main_choice"]
+    return answers["main_choice"] if answers else "Quit"
 
 
 def import_menu():
-    """
-    Ask user for SD card folder, SSD root, and whether to skip .mov
-    """
-    console.print("\n")  # Add spacing
+    """Ask user for SD card folder, SSD root, and whether to skip videos."""
+    console.print("\n")
     questions = [
         inquirer.Text(
             "sd_folder",
@@ -789,21 +1084,24 @@ def import_menu():
 
 
 def rsync_menu():
-    """
-    Ask user for source, destination, exclude .mov, and use --delete
-    """
-    console.print("\n")  # Add spacing
+    """Ask user for source, destination, exclude videos, --checksum, and --delete."""
+    console.print("\n")
     questions = [
         inquirer.Text("source", message="Source folder?", default="/Volumes/ssd/imgs"),
         inquirer.Text(
             "destination", message="Destination folder?", default="/Volumes/hdd/imgs"
         ),
         inquirer.Confirm(
-            "exclude_mov", message="Exclude video files from syncing?", default=False
+            "exclude_mov", message="Exclude ALL video files from syncing?", default=False
+        ),
+        inquirer.Confirm(
+            "use_checksum",
+            message="Verify by checksum (slower, repairs corrupted same-size files)?",
+            default=False,
         ),
         inquirer.Confirm(
             "do_delete",
-            message="Use --delete on destination files not in source?",
+            message="Use --delete (remove dest files not in source)? You'll get a dry-run preview first.",
             default=False,
         ),
     ]
@@ -811,13 +1109,13 @@ def rsync_menu():
 
 
 def main():
-    console.print("\n")  # Start with blank line
+    console.print("\n")
     console.print(
         Panel.fit(
             "[bold cyan]Photography Management Tool[/]",
             subtitle="Organize and sync your photos with ease",
-            padding=(1, 3),  # Add more padding
-            width=80,  # Specify width to prevent subtitle truncation
+            padding=(1, 3),
+            width=80,
         )
     )
 
@@ -827,13 +1125,24 @@ def main():
 
             if choice == "Import from SD card":
                 ans = import_menu()
+                if not ans:
+                    continue
+                try:
+                    workers = int(ans["max_workers"])
+                    if workers < 1:
+                        raise ValueError
+                except (ValueError, TypeError):
+                    console.print(
+                        "[yellow]Invalid worker count; defaulting to 8.[/]"
+                    )
+                    workers = 8
                 try:
                     import_from_sd(
                         sd_folder=ans["sd_folder"],
                         ssd_root=ans["ssd_root"],
                         skip_mov=ans["skip_mov"],
                         verbose=ans["verbose"],
-                        max_workers=int(ans["max_workers"]),
+                        max_workers=workers,
                     )
                 except Exception as e:
                     console.print(
@@ -845,12 +1154,15 @@ def main():
 
             elif choice == "Sync drives (rsync)":
                 ans = rsync_menu()
+                if not ans:
+                    continue
                 try:
                     rsync_folders(
                         source=ans["source"],
                         destination=ans["destination"],
                         exclude_mov=ans["exclude_mov"],
                         do_delete=ans["do_delete"],
+                        use_checksum=ans["use_checksum"],
                     )
                 except Exception as e:
                     console.print(f"\n[bold red]ERROR[/] Sync process failed: {str(e)}")
@@ -859,9 +1171,7 @@ def main():
                     )
 
             elif choice == "Quit":
-                console.print(
-                    "\n[blue]INFO[/] Exiting the tool.\n"
-                )  # Add newline after exit message
+                console.print("\n[blue]INFO[/] Exiting the tool.\n")
                 break
 
         except KeyboardInterrupt:

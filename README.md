@@ -4,13 +4,14 @@ A command-line tool for efficient photography workflow management. Organizes pho
 
 ## Features
 
-- **Import from SD**: Copy photos from SD cards to organized YYYY.MM folders
-- **Auto-organization**: Uses EXIF data to sort photos by capture date
-- **Sidecar handling**: Automatically copies associated sidecar files (.xmp, .raf, etc.)
-- **Drive sync**: Rsync integration for reliable syncing between drives
-- **Parallel processing**: Multi-threaded file operations for faster imports
-- **Duplicate detection**: Skips identical files to prevent duplicates
-- **Edited versions support**: Recognizes and copies edited versions of photos with naming patterns like basename-1.jpg, basename-HDR.heic, etc.
+- **Import from SD**: Copy (never move) photos from SD cards into organized `YYYY.MM` folders
+- **Auto-organization**: Uses EXIF capture date; falls back to file mtime, and routes truly-undated files to an `Unknown-Date/` folder instead of guessing "today"
+- **Edited versions & sidecars grouped**: an original (`DSF7942.RAF`/`.JPG`), its edits (`DSF7942-1.JPG`, `DSF7942-HDR.heic`, `DSF7942 edited.jpg`, `DSF7942(1).png`) and its sidecars (`.xmp`, `.fp2`, ...) are all filed in the **same date folder as the original**
+- **Integrity-first copies**: Every file is copied to a temp file, **checksum-verified**, then atomically renamed into place — a partial/corrupt file is never left at the destination
+- **No silent overwrites**: A same-name file with *different* content is kept as `name__dup1.ext`, never clobbered
+- **Single-copy guarantee**: Each physical file is copied exactly once (deduped work-list + per-destination locking), so concurrent workers can't corrupt a shared destination
+- **Drive sync**: Hardened `rsync` integration — validates paths, refuses a `--delete` against an empty/unmounted source, and previews deletions with a dry-run before doing anything destructive
+- **Parallel processing**: Multi-threaded copy phase for faster imports
 
 ## Installation
 
@@ -18,40 +19,28 @@ A command-line tool for efficient photography workflow management. Organizes pho
 
 ```bash
 # Install uv if you don't have it
-curl -sSf https://raw.githubusercontent.com/astral-sh/uv/main/install.sh | bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
 
-# Create virtual environment
-uv venv
+# Create the environment and install dependencies from pyproject.toml / uv.lock
+uv sync
 
-# Activate virtual environment
-source .venv/bin/activate  # Linux/macOS
-# or
-.venv\Scripts\activate  # Windows
-
-# Install dependencies
-uv pip install -r requirements.txt
+# Run the app
+uv run myphotoscript.py
 ```
 
 ### Using pip
 
 ```bash
-# Create virtual environment
-python -m venv venv
-
-# Activate virtual environment
-source venv/bin/activate  # Linux/macOS
-# or
-venv\Scripts\activate  # Windows
-
-# Install dependencies
-pip install -r requirements.txt
+python -m venv .venv
+source .venv/bin/activate   # Linux/macOS  (.venv\Scripts\activate on Windows)
+pip install .
 ```
 
 ## Requirements
 
-- Python 3.6+
-- ExifTool installed on your system
-- Rsync (for sync functionality)
+- Python 3.12+
+- [ExifTool](https://exiftool.org/) installed on your system (`brew install exiftool`)
+- Rsync (for the sync functionality)
 
 ## Usage
 
@@ -63,20 +52,24 @@ python myphotoscript.py
 
 ### Import from SD
 
-Copies and organizes photos from SD card to your SSD:
+Copies and organizes files from an SD card to your archive:
 
-- Automatically sorts into YYYY.MM folders based on EXIF data
-- Detects and copies sidecar files
-- Checks for duplicates to avoid copying the same file twice
-- Handles edited versions with different naming patterns (e.g., DSF7942-1.JPG, DSF7942-HDR.HEIC)
+- Sorts each file into a `YYYY.MM` folder based on its EXIF capture date
+- Files with no usable EXIF date fall back to the file's modification time; if even that is implausible they go to `Unknown-Date/` (reported at the end so you can sort them)
+- Sidecars (`.xmp`, ...) are filed alongside their same-stem photo
+- Each file is copied exactly once, checksum-verified, and written atomically
+- A same-name file whose content differs is preserved as `name__dup1.ext` — nothing is ever overwritten
+- Re-running an import is idempotent: identical files already present are skipped
+- **Edited versions stay with the original**: `DSF7942.RAF`, `DSF7942-1.JPG`, `DSF7942-HDR.heic`, `DSF7942 edited.jpg`, `DSF7942(1).png` and their sidecars are all filed in the **same date folder** as the original `DSF7942` — each copied exactly once (no duplication across folders)
 
 ### Sync drives (rsync)
 
-Synchronizes your photo library between drives:
+Synchronizes your photo library between drives, defensively:
 
-- Fast, efficient rsync-based sync
-- Option to exclude MOV files
-- Optional deletion of files no longer in source
+- Validates that source and destination exist (and that the source is non-empty before any `--delete`)
+- Option to exclude **all** video formats (case-insensitive), not just `.mov`
+- Optional `--checksum` for content-based sync (repairs corrupted same-size files)
+- `--delete` always runs a `--dry-run` first and lists what would be removed, then asks for confirmation
 
 ## Testing
 
@@ -84,29 +77,20 @@ The project includes a test suite built with pytest to ensure reliability.
 
 ### Running Tests
 
-Install pytest first:
-
 ```bash
-# Using uv
-uv pip install pytest
-
-# Using pip
-pip install pytest
-```
-
-Run the tests:
-
-```bash
-python -m pytest test_myphotoscript.py -v
+uv run --with pytest pytest -q
 ```
 
 ### Test Coverage
 
-The tests cover key functionalities:
+The suite exercises the data-integrity behaviors directly (with real files, not mocks):
 
-- **Edited versions handling**: Verifies that variations of a file (DSF7942.RAF → DSF7942-1.JPG, DSF7942-HDR.HEIC) are properly detected and copied
-- **Duplicate detection**: Ensures identical files aren't copied twice
-- **Error handling**: Validates proper error responses during file operations
+- **Conflict safety**: a same-name/different-content file is kept as `__dup1`, the original is preserved
+- **Duplicate detection**: real size+checksum comparison; re-imports are idempotent
+- **Atomic + verified copy**: checksum mismatch fails closed and leaves no partial file
+- **Date routing**: EXIF → mtime → `Unknown-Date/`; invalid dates (`0000:00:00`, month `13`) are rejected
+- **Single-copy planning**: every physical file is planned exactly once; `skip_mov` drops companion videos too
+- **Rsync guardrails**: refuses `--delete` against an empty source; previews deletions; passes `--checksum`
 
 ### Adding Tests
 
