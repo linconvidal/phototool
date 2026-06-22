@@ -646,5 +646,81 @@ def test_plan_fullname_xmp_sidecar_attaches_to_media(temp_directories):
     assert by_name["DSF1.RAF.xmp"]["folder"] == "2020.02"  # inherited, not orphaned
 
 
+# --------------------------------------------------------------------------
+# verify_import (read-only card-vs-archive safety check)
+# --------------------------------------------------------------------------
+
+
+def test_archive_match_key_strips_dup_and_lowercases():
+    assert myphotoscript.archive_match_key("DSC1.JPG") == "dsc1.jpg"
+    assert myphotoscript.archive_match_key("DSC1__dup1.JPG") == "dsc1.jpg"
+    assert myphotoscript.archive_match_key("DSC1__dup12.RAF") == "dsc1.raf"
+    # a real "__dup"-looking name without trailing digits is not stripped mid-stem
+    assert myphotoscript.archive_match_key("a__dup1b.jpg") == "a__dup1b.jpg"
+
+
+def test_index_archive_skips_hidden(tmp_path):
+    write(tmp_path / "2020.01" / "A.JPG", b"a")
+    write(tmp_path / "2020.01" / "._A.JPG", b"junk")
+    write(tmp_path / "2020.01" / ".DS_Store", b"junk")
+    index, count = myphotoscript.index_archive(tmp_path)
+    assert count == 1
+    assert "a.jpg" in index
+
+
+def test_verify_import_all_present_is_safe(temp_directories):
+    card, arch = temp_directories
+    write(card / "DSC1.JPG", b"photo1")
+    write(card / "DSC2.RAF", b"photo2")
+    # archive holds identical copies (in date folders, possibly dup-renamed)
+    write(arch / "2020.01" / "DSC1.JPG", b"photo1")
+    write(arch / "2020.02" / "DSC2__dup1.RAF", b"photo2")
+    res = myphotoscript.verify_import(card, arch, verify_checksum=True)
+    assert len(res["ok"]) == 2
+    assert res["missing"] == [] and res["content_mismatch"] == []
+    assert res["safe"] is True
+
+
+def test_verify_import_flags_missing(temp_directories):
+    card, arch = temp_directories
+    write(card / "NEW.JPG", b"unimported")
+    res = myphotoscript.verify_import(card, arch, verify_checksum=True)
+    assert len(res["missing"]) == 1 and res["ok"] == []
+    assert res["safe"] is False
+
+
+def test_verify_import_flags_corruption_checksum_only(temp_directories):
+    """Same name + same size + different bytes = caught by checksum, missed by size."""
+    card, arch = temp_directories
+    write(card / "DSC1.JPG", b"GOODDATA")
+    write(arch / "2020.01" / "DSC1.JPG", b"BADDATA!")  # same length, different bytes
+    res_sz = myphotoscript.verify_import(card, arch, verify_checksum=False)
+    assert res_sz["ok"] == ["%s" % (card / "DSC1.JPG")]  # size-only is fooled
+    res_md5 = myphotoscript.verify_import(card, arch, verify_checksum=True)
+    assert len(res_md5["content_mismatch"]) == 1 and res_md5["ok"] == []
+
+
+def test_verify_import_ignores_hidden_card_files(temp_directories):
+    card, arch = temp_directories
+    write(card / "DSC1.JPG", b"x")
+    write(card / "._DSC1.JPG", b"junk")  # AppleDouble - not checked
+    write(arch / "2020.01" / "DSC1.JPG", b"x")
+    res = myphotoscript.verify_import(card, arch, verify_checksum=True)
+    assert len(res["ok"]) == 1 and res["missing"] == []
+
+
+def test_run_verify_exit_codes(temp_directories):
+    card, arch = temp_directories
+    write(card / "DSC1.JPG", b"x")
+    # not safe yet: card file missing from archive -> exit 1
+    assert myphotoscript.run(["verify", str(card), str(arch)]) == 1
+    # add identical copy -> safe -> exit 0
+    write(arch / "2020.01" / "DSC1.JPG", b"x")
+    assert myphotoscript.run(["verify", str(card), str(arch)]) == 0
+    # bad usage -> exit 2
+    assert myphotoscript.run(["verify"]) == 2
+    assert myphotoscript.run(["verify", str(card)]) == 2
+
+
 if __name__ == "__main__":
     pytest.main(["-v", "test_myphotoscript.py"])

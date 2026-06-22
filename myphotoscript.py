@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 
 import os
+import re
+import sys
 import errno
 import json
 import shutil
@@ -1037,7 +1039,197 @@ def rsync_folders(
 
 
 # -----------------------------------------
-# 7. Main Interactive CLI with python-inquirer
+# 7. "Verify" Workflow (card vs archive, read-only)
+# -----------------------------------------
+
+
+def archive_match_key(filename):
+    """
+    Normalized key for matching a card file to its archive copy: lowercased
+    basename with a trailing __dupN stripped, so a card's 'X.JPG' matches both
+    'X.JPG' and a conflict-renamed 'X__dup1.JPG' in the archive.
+    """
+    p = Path(filename)
+    stem = re.sub(rf"{re.escape(CONFLICT_SUFFIX)}\d+$", "", p.stem)
+    return (stem + p.suffix).lower()
+
+
+def index_archive(ssd_root):
+    """Index every real (non-hidden) archive file: archive_match_key -> [(Path, size)]."""
+    index = defaultdict(list)
+    count = 0
+    for root, _, files in os.walk(ssd_root):
+        for fn in files:
+            if fn.startswith("."):
+                continue
+            p = Path(root) / fn
+            try:
+                size = p.stat().st_size
+            except OSError:
+                continue
+            index[archive_match_key(fn)].append((p, size))
+            count += 1
+    return index, count
+
+
+def verify_import(card_folder, ssd_root, verify_checksum=True, max_consecutive_errors=10):
+    """
+    Read-only safety check before wiping a card: confirm every real file on
+    card_folder has a byte-identical copy (or same-size, if verify_checksum=False)
+    somewhere under ssd_root. Nothing is written or deleted.
+
+    Each card file is classified ok / missing / size_mismatch / content_mismatch /
+    unreadable. Aborts early if the card throws many consecutive read errors (i.e.
+    it was unplugged). Returns the results dict and prints a SAFE-TO-WIPE verdict.
+    """
+    card_folder = Path(card_folder)
+    ssd_root = Path(ssd_root)
+
+    if not card_folder.is_dir():
+        console.print(f"\n[bold red]ERROR[/] Card folder '{card_folder}' not found.\n")
+        return None
+    if not ssd_root.is_dir():
+        console.print(f"\n[bold red]ERROR[/] Archive root '{ssd_root}' not found.\n")
+        return None
+
+    with console.status("[blue]Indexing archive...", spinner="dots"):
+        index, indexed = index_archive(ssd_root)
+    console.print(f"[green]Indexed {indexed} archive files[/]")
+
+    card_files = [
+        p for p in card_folder.rglob("*") if p.is_file() and not p.name.startswith(".")
+    ]
+    total = len(card_files)
+    console.print(
+        f"[blue]Verifying {total} card files "
+        f"({'checksum' if verify_checksum else 'size only'})...[/]\n"
+    )
+
+    results = {
+        "ok": [],
+        "missing": [],
+        "size_mismatch": [],
+        "content_mismatch": [],
+        "unreadable": [],
+    }
+    consecutive = 0
+    aborted = False
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+        TextColumn("[cyan]{task.completed}/{task.total}[/]"),
+        TimeElapsedColumn(),
+        console=console,
+    ) as progress:
+        task = progress.add_task("[green]Verifying...", total=total)
+        for cf in card_files:
+            try:
+                cands = index.get(archive_match_key(cf.name), [])
+                if not cands:
+                    results["missing"].append(str(cf))
+                else:
+                    csize = cf.stat().st_size
+                    same_size = [p for p, sz in cands if sz == csize]
+                    if not same_size:
+                        results["size_mismatch"].append((str(cf), csize))
+                    elif verify_checksum:
+                        cmd5 = calculate_file_checksum(cf)
+                        if cmd5 is None:
+                            raise OSError("could not read card file")
+                        if any(calculate_file_checksum(p) == cmd5 for p in same_size):
+                            results["ok"].append(str(cf))
+                        else:
+                            results["content_mismatch"].append(
+                                (str(cf), [str(p) for p in same_size])
+                            )
+                    else:
+                        results["ok"].append(str(cf))
+                consecutive = 0
+            except OSError as e:
+                results["unreadable"].append((str(cf), str(e)))
+                consecutive += 1
+                if consecutive >= max_consecutive_errors:
+                    console.print(
+                        f"\n[bold red]ABORTED[/] {consecutive} consecutive read errors "
+                        "— the card looks disconnected. Re-mount it and verify again."
+                    )
+                    aborted = True
+                    break
+            finally:
+                progress.update(task, advance=1)
+
+    problems = bool(
+        results["missing"]
+        or results["size_mismatch"]
+        or results["content_mismatch"]
+        or results["unreadable"]
+    )
+    results["aborted"] = aborted
+    results["safe"] = not problems and not aborted
+
+    _print_verify_summary(card_folder, ssd_root, total, results, verify_checksum)
+    return results
+
+
+def _print_verify_summary(card_folder, ssd_root, total, results, verify_checksum):
+    """Render the verification report and the SAFE-TO-WIPE verdict."""
+    table = Table(title="Verification Summary")
+    table.add_column("Metric", style="cyan")
+    table.add_column("Count", style="green")
+    table.add_row("Card files checked", str(total))
+    table.add_row("OK (identical copy in archive)", str(len(results["ok"])))
+    table.add_row("MISSING (not in archive)", str(len(results["missing"])))
+    table.add_row("SIZE MISMATCH", str(len(results["size_mismatch"])))
+    table.add_row(
+        "CONTENT MISMATCH (corrupt/different)", str(len(results["content_mismatch"]))
+    )
+    table.add_row("UNREADABLE (card read error)", str(len(results["unreadable"])))
+    console.print(Panel.fit(table, title="[bold]VERIFY COMPLETE[/]"))
+
+    max_display = 50
+
+    def show(title, rows, fmt, style="yellow"):
+        if not rows:
+            return
+        t = Table(title=f"{title} ({len(rows)})")
+        t.add_column("File", style=style)
+        for r in rows[:max_display]:
+            t.add_row(fmt(r))
+        if len(rows) > max_display:
+            t.add_row(f"... and {len(rows) - max_display} more")
+        console.print(t)
+
+    show("MISSING from archive", results["missing"], lambda r: r, "red")
+    show("SIZE MISMATCH", results["size_mismatch"], lambda r: f"{r[0]} ({r[1]} B)")
+    show("CONTENT MISMATCH (likely corrupt)", results["content_mismatch"], lambda r: r[0], "red")
+    show("UNREADABLE", results["unreadable"], lambda r: f"{r[0]}: {r[1]}", "red")
+
+    if results["safe"]:
+        console.print(
+            Panel.fit(
+                f"[bold green]SAFE TO WIPE[/] — every file on {card_folder} has an "
+                f"identical copy under {ssd_root}.",
+                border_style="green",
+            )
+        )
+    else:
+        console.print(
+            Panel.fit(
+                "[bold red]NOT SAFE TO WIPE[/] — resolve the items above first.",
+                border_style="red",
+            )
+        )
+    if not verify_checksum:
+        console.print(
+            "[yellow]Note: size-only check — run with checksum to catch silent corruption.[/]"
+        )
+
+
+# -----------------------------------------
+# 8. Main Interactive CLI with python-inquirer
 # -----------------------------------------
 
 
@@ -1055,7 +1247,12 @@ def main_menu():
         inquirer.List(
             "main_choice",
             message="What do you want to do?",
-            choices=["Import from SD card", "Sync drives (rsync)", "Quit"],
+            choices=[
+                "Import from SD card",
+                "Sync drives (rsync)",
+                "Verify card against archive",
+                "Quit",
+            ],
         )
     ]
     answers = inquirer.prompt(questions)
@@ -1103,6 +1300,27 @@ def rsync_menu():
             "do_delete",
             message="Use --delete (remove dest files not in source)? You'll get a dry-run preview first.",
             default=False,
+        ),
+    ]
+    return inquirer.prompt(questions)
+
+
+def verify_menu():
+    """Ask user for the card folder, archive root, and checksum vs size-only."""
+    console.print("\n")
+    questions = [
+        inquirer.Text(
+            "card_folder",
+            message="Path to card/folder to verify?",
+            default="/Volumes/SDCARD/DCIM",
+        ),
+        inquirer.Text(
+            "ssd_root", message="Path to archive root?", default="/Volumes/ssd/imgs"
+        ),
+        inquirer.Confirm(
+            "verify_checksum",
+            message="Full checksum verification (slower, catches silent corruption)?",
+            default=True,
         ),
     ]
     return inquirer.prompt(questions)
@@ -1170,6 +1388,21 @@ def main():
                         "[yellow]Please check if all drives are properly connected and try again.[/]"
                     )
 
+            elif choice == "Verify card against archive":
+                ans = verify_menu()
+                if not ans:
+                    continue
+                try:
+                    verify_import(
+                        card_folder=ans["card_folder"],
+                        ssd_root=ans["ssd_root"],
+                        verify_checksum=ans["verify_checksum"],
+                    )
+                except Exception as e:
+                    console.print(
+                        f"\n[bold red]ERROR[/] Verification failed: {str(e)}"
+                    )
+
             elif choice == "Quit":
                 console.print("\n[blue]INFO[/] Exiting the tool.\n")
                 break
@@ -1185,5 +1418,31 @@ def main():
             continue
 
 
-if __name__ == "__main__":
+def run(argv):
+    """
+    Entry point. With no args, launch the interactive menu. The non-interactive
+    verify mode lets the check run headless / be scripted:
+
+        myphotoscript.py verify <card_folder> <archive_root> [--size-only]
+
+    Returns a process exit code: 0 = safe to wipe, 1 = NOT safe (or error),
+    2 = bad usage.
+    """
+    if argv and argv[0] == "verify":
+        rest = argv[1:]
+        size_only = "--size-only" in rest
+        paths = [a for a in rest if not a.startswith("-")]
+        if len(paths) != 2:
+            console.print(
+                "[red]Usage: myphotoscript.py verify <card_folder> <archive_root> "
+                "[--size-only][/]"
+            )
+            return 2
+        results = verify_import(paths[0], paths[1], verify_checksum=not size_only)
+        return 0 if (results and results.get("safe")) else 1
     main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(run(sys.argv[1:]))
