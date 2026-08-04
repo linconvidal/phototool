@@ -21,7 +21,7 @@ import rawpy
 from PIL import Image
 
 from .domain import JPEG_EXTENSIONS, RAW_EXTENSIONS, XMP_EXTENSION, PhotoFrame, PhotoMetadata
-from .metadata import MAX_METADATA_SOURCE_BYTES, extract_photo_metadata
+from .metadata import MAX_METADATA_SOURCE_BYTES, extract_photo_metadata, merge_metadata
 
 LOGGER = logging.getLogger(__name__)
 _ReadResult = TypeVar("_ReadResult")
@@ -245,27 +245,46 @@ def _preview_dimensions(boundary: LibraryBoundary, relative: str) -> tuple[int, 
 
 def _photo_metadata(
     boundary: LibraryBoundary,
-    relative: str,
-    expected_version: str,
+    raw_rel: str | None,
+    jpeg_rel: str | None,
+    xmp_rel: str | None,
     fallback_dimensions: tuple[int, int] | None,
 ) -> PhotoMetadata:
-    suffix = Path(relative).suffix.casefold()
-    allowed_suffixes = JPEG_EXTENSIONS if suffix in JPEG_EXTENSIONS else RAW_EXTENSIONS
-    descriptor, metadata = boundary.open_existing_descriptor(relative, allowed_suffixes)
-    try:
-        if media_identity_version(metadata) != expected_version:
-            return PhotoMetadata(status="error", error="metadata-source-changed-during-scan")
-        return extract_photo_metadata(
-            descriptor,
-            relative,
-            metadata.st_size,
-            fallback_dimensions=fallback_dimensions,
-        )
-    except Exception:
-        LOGGER.exception("Metadata extraction failed safely for %s", relative)
+    sources = []
+
+    for rel in (raw_rel, xmp_rel, jpeg_rel):
+        if not rel:
+            continue
+        try:
+            suffix = Path(rel).suffix.casefold()
+            if suffix in JPEG_EXTENSIONS:
+                allowed_suffixes = JPEG_EXTENSIONS
+            elif suffix == XMP_EXTENSION:
+                allowed_suffixes = frozenset({XMP_EXTENSION})
+            else:
+                allowed_suffixes = RAW_EXTENSIONS
+
+            descriptor, metadata = boundary.open_existing_descriptor(rel, allowed_suffixes)
+            try:
+                sources.append(
+                    extract_photo_metadata(
+                        descriptor,
+                        rel,
+                        metadata.st_size,
+                        fallback_dimensions=fallback_dimensions
+                        if suffix in RAW_EXTENSIONS or suffix in JPEG_EXTENSIONS
+                        else None,
+                    )
+                )
+            finally:
+                os.close(descriptor)
+        except Exception:
+            LOGGER.exception("Metadata extraction failed safely for %s", rel)
+
+    if not sources:
         return PhotoMetadata(status="error", error="unexpected-metadata-error")
-    finally:
-        os.close(descriptor)
+
+    return merge_metadata(*sources)
 
 
 def _sidecar_issue(canonical: list[str], legacy: list[str]) -> str | None:
@@ -459,8 +478,9 @@ def scan_library(
                 )
                 photo_metadata = _photo_metadata(
                     boundary,
-                    jpeg or raw,
-                    preview_version,
+                    raw,
+                    jpeg,
+                    canonical[0] if len(canonical) == 1 else None,
                     (preview_width, preview_height) if dimensions_observed else None,
                 )
                 frame = PhotoFrame(
@@ -502,8 +522,9 @@ def scan_library(
             preview_width, preview_height, dimensions_observed = _preview_dimensions(boundary, jpeg)
             photo_metadata = _photo_metadata(
                 boundary,
+                None,
                 jpeg,
-                preview_version,
+                canonical[0] if len(canonical) == 1 else None,
                 (preview_width, preview_height) if dimensions_observed else None,
             )
             frame = PhotoFrame(

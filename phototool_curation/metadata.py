@@ -271,19 +271,35 @@ def _jpeg_metadata(descriptor: int) -> PhotoMetadata:
 
 def _raw_metadata(descriptor: int) -> PhotoMetadata:
     errors: set[str] = set()
+    sizes = None
+    other = None
+    lens = None
+
     try:
         with rawpy.imread(f"/proc/self/fd/{descriptor}") as raw:
-            other = raw.other
-            lens = raw.lens
-            sizes = raw.sizes
+            try:
+                sizes = raw.sizes
+            except Exception:  # noqa: BLE001, S110
+                pass
+            try:
+                lens = raw.lens
+            except Exception:  # noqa: BLE001, S110
+                pass
+            try:
+                other = raw.other
+            except Exception:  # noqa: BLE001, S110
+                pass
     except (rawpy.LibRawError, OSError, ValueError):
         return PhotoMetadata(status="error", error="unreadable-raw-metadata")
 
-    timestamp = getattr(other, "timestamp", None)
+    timestamp = getattr(other, "timestamp", None) if other else None
     captured_at = None
     if isinstance(timestamp, datetime) and 1971 < timestamp.year < 3000:
         captured_at = timestamp.isoformat(timespec="seconds")
-    lens_model = _clean_text(getattr(lens, "model", None), errors, "invalid-lens-model")
+    lens_model = (
+        _clean_text(getattr(lens, "model", None), errors, "invalid-lens-model") if lens else None
+    )
+
     return _result(
         errors,
         captured_at=captured_at,
@@ -296,32 +312,171 @@ def _raw_metadata(descriptor: int) -> PhotoMetadata:
             "invalid-focal-length",
             minimum=0.01,
             maximum=10_000,
-        ),
+        )
+        if other
+        else None,
         aperture=_number(
             getattr(other, "aperture", None),
             errors,
             "invalid-aperture",
             minimum=0.1,
             maximum=128,
-        ),
+        )
+        if other
+        else None,
         exposure_seconds=_number(
             getattr(other, "shutter_speed", None),
             errors,
             "invalid-exposure-time",
             minimum=0.000001,
             maximum=86_400,
-        ),
+        )
+        if other
+        else None,
         iso=_integer(
             getattr(other, "iso_speed", None),
             errors,
             "invalid-iso",
             minimum=1,
             maximum=10_000_000,
-        ),
+        )
+        if other
+        else None,
         latitude=None,
         longitude=None,
-        width=sizes.width if sizes.width > 0 else None,
-        height=sizes.height if sizes.height > 0 else None,
+        width=sizes.width if sizes and sizes.width > 0 else None,
+        height=sizes.height if sizes and sizes.height > 0 else None,
+    )
+
+
+import io
+from dataclasses import fields
+
+from lxml import etree
+
+XMP_META_NS = "adobe:ns:meta/"
+RDF_NS = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+XMP_NS = "http://ns.adobe.com/xap/1.0/"
+EXIF_NS = "http://ns.adobe.com/exif/1.0/"
+AUX_NS = "http://ns.adobe.com/exif/1.0/aux/"
+TIFF_NS = "http://ns.adobe.com/tiff/1.0/"
+
+
+def merge_metadata(*sources: PhotoMetadata | None) -> PhotoMetadata:
+    values = {}
+    errors = set()
+    has_values = False
+
+    for source in sources:
+        if not source:
+            continue
+        if source.error:
+            errors.update(source.error.split(","))
+        for field in fields(PhotoMetadata):
+            if field.name in ("status", "error"):
+                continue
+            val = getattr(source, field.name)
+            if val is not None and values.get(field.name) is None:
+                values[field.name] = val
+                has_values = True
+
+    if errors:
+        status = "partial" if has_values else "error"
+    else:
+        status = "available" if has_values else "missing"
+
+    return PhotoMetadata(
+        **values,
+        status=status,
+        error=",".join(sorted(errors)) or None,
+    )
+
+
+def _get_single(tree: etree._ElementTree, qname: str) -> str | None:
+    for desc in tree.iter(f"{{{RDF_NS}}}Description"):
+        if qname in desc.attrib:
+            return desc.attrib[qname]
+        for child in desc:
+            if child.tag == qname:
+                for li in child.iter(f"{{{RDF_NS}}}li"):
+                    return li.text
+                return child.text
+    return None
+
+
+def _xmp_metadata(descriptor: int) -> PhotoMetadata:
+    errors: set[str] = set()
+    try:
+        with os.fdopen(os.dup(descriptor), "rb") as stream:
+            tree = etree.parse(io.BytesIO(stream.read()))
+    except Exception:  # noqa: BLE001
+        return PhotoMetadata(status="error", error="unreadable-xmp-metadata")
+
+    date_str = _get_single(tree, f"{{{EXIF_NS}}}DateTimeOriginal") or _get_single(
+        tree, f"{{{XMP_NS}}}CreateDate"
+    )
+    captured_at = None
+    if date_str and len(date_str) >= 19:
+        captured_at = date_str[:19].replace(":", "-").replace(" ", "T")
+        # Ensure it resembles YYYY-MM-DDTHH:MM:SS
+        if len(captured_at) >= 19 and captured_at[10] == "T":
+            # Just keep the first 19 chars (which normally are valid if isoformat)
+            pass
+
+    focal_str = _get_single(tree, f"{{{EXIF_NS}}}FocalLength")
+    aperture_str = _get_single(tree, f"{{{EXIF_NS}}}FNumber")
+    exposure_str = _get_single(tree, f"{{{EXIF_NS}}}ExposureTime")
+
+    def parse_frac(val: str | None, code: str, min_v: float, max_v: float) -> float | None:
+        if not val:
+            return None
+        try:
+            if "/" in val:
+                n, d = val.split("/")
+                v = float(n) / float(d)
+            else:
+                v = float(val)
+            if min_v <= v <= max_v:
+                return v
+        except Exception:  # noqa: BLE001, S110
+            pass
+        errors.add(code)
+        return None
+
+    focal = parse_frac(focal_str, "invalid-focal-length", 0.01, 10000)
+    aperture = parse_frac(aperture_str, "invalid-aperture", 0.1, 128)
+    exposure = parse_frac(exposure_str, "invalid-exposure-time", 0.000001, 86400)
+
+    iso_str = _get_single(tree, f"{{{EXIF_NS}}}ISOSpeedRatings")
+    iso = None
+    if iso_str:
+        try:
+            iso = int(iso_str)
+        except ValueError:
+            errors.add("invalid-iso")
+
+    make = _clean_text(_get_single(tree, f"{{{TIFF_NS}}}Make"), errors, "invalid-camera-make")
+    model = _clean_text(_get_single(tree, f"{{{TIFF_NS}}}Model"), errors, "invalid-camera-model")
+    lens = _clean_text(
+        _get_single(tree, f"{{{AUX_NS}}}Lens") or _get_single(tree, f"{{{EXIF_NS}}}LensModel"),
+        errors,
+        "invalid-lens-model",
+    )
+
+    return _result(
+        errors,
+        captured_at=captured_at,
+        camera_make=make,
+        camera_model=model,
+        lens=lens,
+        focal_length=focal,
+        aperture=aperture,
+        exposure_seconds=exposure,
+        iso=iso,
+        latitude=None,
+        longitude=None,
+        width=None,
+        height=None,
     )
 
 
@@ -342,7 +497,15 @@ def extract_photo_metadata(
     if suffix in JPEG_EXTENSIONS:
         result = _jpeg_metadata(descriptor)
     elif suffix in RAW_EXTENSIONS:
-        result = _raw_metadata(descriptor)
+        raw_res = _raw_metadata(descriptor)
+        # Try to extract EXIF from TIFF-based RAWs using Pillow
+        try:
+            tiff_res = _jpeg_metadata(descriptor)
+            result = merge_metadata(raw_res, tiff_res)
+        except Exception:  # noqa: BLE001
+            result = raw_res
+    elif suffix == ".xmp":
+        result = _xmp_metadata(descriptor)
     else:
         return PhotoMetadata(status="error", error="unsupported-metadata-source")
 

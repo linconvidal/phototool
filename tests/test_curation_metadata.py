@@ -323,3 +323,67 @@ def test_raw_only_metadata_uses_libraw_observations_without_timezone(
     assert metadata.exposure_seconds == 1 / 125
     assert metadata.iso == 800
     assert (metadata.width, metadata.height) == (6000, 4000)
+
+
+def test_merge_metadata_prioritizes_raw_over_xmp_and_jpeg():
+    from phototool_curation.domain import PhotoMetadata
+    from phototool_curation.metadata import merge_metadata
+
+    raw = PhotoMetadata(camera_make="RAW_MAKE", width=1000)
+    xmp = PhotoMetadata(camera_model="XMP_MODEL", width=2000, iso=100)
+    jpeg = PhotoMetadata(camera_make="JPEG_MAKE", iso=200, aperture=2.8)
+
+    merged = merge_metadata(raw, xmp, jpeg)
+    assert merged.camera_make == "RAW_MAKE"
+    assert merged.camera_model == "XMP_MODEL"
+    assert merged.iso == 100
+    assert merged.aperture == 2.8
+    assert merged.width == 1000
+    assert merged.status == "available"
+
+
+def test_xmp_metadata_extraction(library_paths: tuple[Path, Path]):
+    from phototool_curation.metadata import extract_photo_metadata
+
+    library, _ = library_paths
+
+    xmp_bytes = b"""<?xml version="1.0" encoding="UTF-8"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="XMP Core 6.0.0">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:exif="http://ns.adobe.com/exif/1.0/"
+    xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+    xmlns:tiff="http://ns.adobe.com/tiff/1.0/"
+    xmlns:aux="http://ns.adobe.com/exif/1.0/aux/"
+   exif:DateTimeOriginal="2017-06-14T17:43:15.850"
+   exif:FocalLength="35/1"
+   exif:FNumber="14/5"
+   exif:ExposureTime="1/250"
+   tiff:Make="Canon"
+   tiff:Model="Canon EOS REBEL T2i"
+   aux:Lens="35mm">
+   <exif:ISOSpeedRatings>
+    <rdf:Seq>
+     <rdf:li>800</rdf:li>
+    </rdf:Seq>
+   </exif:ISOSpeedRatings>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>"""
+    xmp_file = library / "test.xmp"
+    xmp_file.write_bytes(xmp_bytes)
+
+    import os
+
+    fd = os.open(str(xmp_file), os.O_RDONLY)
+    metadata = extract_photo_metadata(fd, "test.xmp", len(xmp_bytes))
+    os.close(fd)
+
+    assert metadata.captured_at == "2017-06-14T17-43-15"
+    assert metadata.focal_length == 35.0
+    assert metadata.aperture == 2.8
+    assert metadata.exposure_seconds == 1 / 250
+    assert metadata.camera_make == "Canon"
+    assert metadata.camera_model == "Canon EOS REBEL T2i"
+    assert metadata.lens == "35mm"
+    assert metadata.iso == 800
