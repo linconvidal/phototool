@@ -8,6 +8,7 @@ import os
 import secrets
 import sqlite3
 import stat
+import unicodedata
 from collections import defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -20,11 +21,23 @@ from typing import TypeVar
 import rawpy
 from PIL import Image
 
-from .domain import JPEG_EXTENSIONS, RAW_EXTENSIONS, XMP_EXTENSION, PhotoFrame, PhotoMetadata
-from .metadata import MAX_METADATA_SOURCE_BYTES, extract_photo_metadata, merge_metadata
+from .domain import (
+    JPEG_EXTENSIONS,
+    RAW_EXTENSIONS,
+    SUPPORTED_LABELS,
+    XMP_EXTENSION,
+    EditorialState,
+    Flag,
+    PhotoFrame,
+    PhotoMetadata,
+)
+from .metadata import MAX_METADATA_SOURCE_BYTES, extract_photo_metadata
 
 LOGGER = logging.getLogger(__name__)
 _ReadResult = TypeVar("_ReadResult")
+# SQLite bounds how many bound parameters one statement may carry. Batch selections can hold
+# hundreds of thousands of ids, so every "IN (...)" lookup walks the selection in chunks.
+_SQL_ID_CHUNK = 400
 
 
 class LibrarySecurityError(RuntimeError):
@@ -55,11 +68,45 @@ class _WrongLibrarySnapshot(CacheConfigurationError):
     """The index is valid SQLite but belongs to another pinned library root."""
 
 
+class _SyncRequiredSnapshot(CacheConfigurationError):
+    """The snapshot is valid enough to diagnose but must be rebuilt before use."""
+
+
 @dataclass(frozen=True, slots=True)
 class _PreviousSnapshotAlias:
     path: Path
     device: int
     inode: int
+
+
+@dataclass(frozen=True, slots=True)
+class FrameQuery:
+    search: str | None = None
+    keyword: str | None = None
+    start_date: str | None = None
+    end_date: str | None = None
+    flag: str | None = None
+    camera: str | None = None
+    lens: str | None = None
+    min_rating: int | None = None
+    gps: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DateFilterOptions:
+    years: tuple[tuple[int, int], ...] = ()
+    months_by_year: dict[int, tuple[tuple[int, int], ...]] | None = None
+    days_by_month: dict[tuple[int, int], tuple[tuple[int, int], ...]] | None = None
+
+    def months_for(self, year: int | None) -> tuple[tuple[int, int], ...]:
+        if year is None or self.months_by_year is None:
+            return ()
+        return self.months_by_year.get(year, ())
+
+    def days_for(self, year: int | None, month: int | None) -> tuple[tuple[int, int], ...]:
+        if year is None or month is None or self.days_by_month is None:
+            return ()
+        return self.days_by_month.get((year, month), ())
 
 
 class LibraryBoundary:
@@ -177,6 +224,19 @@ class LibraryBoundary:
         finally:
             os.close(descriptor)
 
+    @contextmanager
+    def open_fuji_profile_parent(self, relative: str) -> Iterator[tuple[int, str]]:
+        """Open a pinned parent for an existing X RAW Studio FP2 profile only."""
+
+        rel = self._relative_path(relative)
+        if Path(rel.name).suffix.casefold() != ".fp2":
+            raise LibrarySecurityError("Only FP2 profiles may be opened for writing")
+        descriptor = self._open_directory(rel.parts[:-1])
+        try:
+            yield descriptor, rel.name
+        finally:
+            os.close(descriptor)
+
 
 def _relative(parent: str, name: str) -> str:
     if parent == ".":
@@ -247,44 +307,27 @@ def _photo_metadata(
     boundary: LibraryBoundary,
     raw_rel: str | None,
     jpeg_rel: str | None,
-    xmp_rel: str | None,
-    fallback_dimensions: tuple[int, int] | None,
 ) -> PhotoMetadata:
-    sources = []
+    """Read technical capture metadata from exactly one authoritative media file.
 
-    for rel in (raw_rel, xmp_rel, jpeg_rel):
-        if not rel:
-            continue
-        try:
-            suffix = Path(rel).suffix.casefold()
-            if suffix in JPEG_EXTENSIONS:
-                allowed_suffixes = JPEG_EXTENSIONS
-            elif suffix == XMP_EXTENSION:
-                allowed_suffixes = frozenset({XMP_EXTENSION})
-            else:
-                allowed_suffixes = RAW_EXTENSIONS
+    RAW is authoritative whenever present. JPEG EXIF is read only for standalone JPEG
+    frames. Adjacent XMP remains editorial state and is never used as a technical
+    fallback.
+    """
 
-            descriptor, metadata = boundary.open_existing_descriptor(rel, allowed_suffixes)
-            try:
-                sources.append(
-                    extract_photo_metadata(
-                        descriptor,
-                        rel,
-                        metadata.st_size,
-                        fallback_dimensions=fallback_dimensions
-                        if suffix in RAW_EXTENSIONS or suffix in JPEG_EXTENSIONS
-                        else None,
-                    )
-                )
-            finally:
-                os.close(descriptor)
-        except Exception:
-            LOGGER.exception("Metadata extraction failed safely for %s", rel)
-
-    if not sources:
+    rel = raw_rel or jpeg_rel
+    if rel is None:
         return PhotoMetadata(status="error", error="unexpected-metadata-error")
-
-    return merge_metadata(*sources)
+    allowed_suffixes = RAW_EXTENSIONS if raw_rel is not None else JPEG_EXTENSIONS
+    try:
+        descriptor, metadata = boundary.open_existing_descriptor(rel, allowed_suffixes)
+        try:
+            return extract_photo_metadata(descriptor, rel, metadata.st_size)
+        finally:
+            os.close(descriptor)
+    except Exception:
+        LOGGER.exception("Metadata extraction failed safely for %s", rel)
+        return PhotoMetadata(status="error", error="unexpected-metadata-error")
 
 
 def _sidecar_issue(canonical: list[str], legacy: list[str]) -> str | None:
@@ -473,16 +516,10 @@ def scan_library(
                 preview_device, preview_inode, preview_version = _source_identity(
                     boundary, jpeg or raw
                 )
-                preview_width, preview_height, dimensions_observed = _preview_dimensions(
+                preview_width, preview_height, _dimensions_observed = _preview_dimensions(
                     boundary, jpeg or raw
                 )
-                photo_metadata = _photo_metadata(
-                    boundary,
-                    raw,
-                    jpeg,
-                    canonical[0] if len(canonical) == 1 else None,
-                    (preview_width, preview_height) if dimensions_observed else None,
-                )
+                photo_metadata = _photo_metadata(boundary, raw, jpeg)
                 frame = PhotoFrame(
                     id=_frame_id(raw, authority),
                     folder=folder,
@@ -519,14 +556,10 @@ def scan_library(
             )
             source_device, source_inode, source_version = _source_identity(boundary, jpeg)
             preview_version = source_version
-            preview_width, preview_height, dimensions_observed = _preview_dimensions(boundary, jpeg)
-            photo_metadata = _photo_metadata(
-                boundary,
-                None,
-                jpeg,
-                canonical[0] if len(canonical) == 1 else None,
-                (preview_width, preview_height) if dimensions_observed else None,
+            preview_width, preview_height, _dimensions_observed = _preview_dimensions(
+                boundary, jpeg
             )
+            photo_metadata = _photo_metadata(boundary, None, jpeg)
             frame = PhotoFrame(
                 id=_frame_id(jpeg, authority),
                 folder=folder,
@@ -614,7 +647,9 @@ def prepare_cache_directory(cache_dir: Path | str, boundary: LibraryBoundary) ->
 
 class CurationIndex:
     _AUXILIARY_SUFFIXES = ("-journal", "-wal", "-shm")
-    _FORMAT_VERSION = "1"
+    _FORMAT_VERSION = "4"
+    _SUPPORTED_FORMAT_VERSIONS = frozenset({"4"})
+    _SYNC_REQUIRED_FORMAT_VERSIONS = frozenset({"2", "3"})
     _FRAME_VALUE_COLUMNS = (
         "id",
         "folder",
@@ -644,20 +679,31 @@ class CurationIndex:
         "metadata_height",
         "metadata_status",
         "metadata_error",
+        "editorial_flag",
+        "editorial_good",
+        "editorial_rating",
+        "editorial_label",
+        "editorial_version",
         "writable",
         "issue",
     )
     _FRAME_COLUMNS = frozenset(_FRAME_VALUE_COLUMNS)
+    _KEYWORD_VALUE_COLUMNS = ("frame_id", "keyword", "keyword_casefold", "ordinal")
+    _KEYWORD_COLUMNS = frozenset(_KEYWORD_VALUE_COLUMNS)
     _METADATA_COLUMNS = frozenset({"key", "value"})
     _METADATA_KEYS = frozenset({"library_identity", "format_version", "snapshot_state"})
     _MAX_PATH_CHARACTERS = 4096
     _MAX_NAME_CHARACTERS = 255
     _MAX_METADATA_TEXT_CHARACTERS = 256
+    _MAX_KEYWORD_CHARACTERS = 160
+    _MAX_KEYWORDS_PER_FRAME = 512
     _MAX_ERROR_CHARACTERS = 1024
     _MAX_ISSUE_CHARACTERS = 512
     _MAX_DIMENSION = 1_000_000
     _HEX_DIGITS = frozenset("0123456789abcdef")
     _METADATA_STATUSES = frozenset({"missing", "available", "partial", "error"})
+    _EDITORIAL_FLAGS = frozenset(flag.value for flag in Flag)
+    _EDITORIAL_LABELS = frozenset(label for label in SUPPORTED_LABELS if label is not None)
 
     def __init__(self, database_path: Path, library_identity: str | None = None):
         self.database_path = database_path
@@ -665,6 +711,8 @@ class CurationIndex:
         self.snapshot_state = "missing"
         self.snapshot_photo_count = 0
         self._publication_lock = Lock()
+        self._editorial_revision = 0
+        self._editorial_updates: dict[str, tuple[int, EditorialState]] = {}
         self._load_existing_snapshot()
 
     @property
@@ -686,6 +734,8 @@ class CurationIndex:
                 "O snapshot pertence a outra biblioteca e não foi carregado. "
                 "Sincronize a biblioteca."
             )
+        if self.snapshot_state == "sync-required":
+            return "Snapshot de uma versão anterior. Sincronize a biblioteca."
         return "Snapshot inválido ou incompatível. Sincronize a biblioteca."
 
     @staticmethod
@@ -755,6 +805,18 @@ class CurationIndex:
         if type(value) is not str or not value or len(value) > maximum or "\x00" in value:
             raise cls._semantic_error("bounded string")
         return value
+
+    @staticmethod
+    def _keyword_key(value: str) -> str:
+        return unicodedata.normalize("NFC", value.strip()).casefold()
+
+    @classmethod
+    def _bounded_keyword(cls, value: object) -> str:
+        text = cls._bounded_text(value, maximum=cls._MAX_KEYWORD_CHARACTERS)
+        assert text is not None
+        if any(unicodedata.category(character).startswith("C") for character in text):
+            raise cls._semantic_error("keyword text")
+        return text
 
     @classmethod
     def _relative_snapshot_path(
@@ -924,6 +986,22 @@ class CurationIndex:
             raise cls._semantic_error("metadata status")
 
     @classmethod
+    def _validate_frame_editorial(cls, row: sqlite3.Row) -> None:
+        flag = row["editorial_flag"]
+        if type(flag) is not str or flag not in cls._EDITORIAL_FLAGS:
+            raise cls._semantic_error("editorial flag")
+        good = row["editorial_good"]
+        if good is not None and (type(good) is not int or good not in {0, 1}):
+            raise cls._semantic_error("editorial good")
+        rating = row["editorial_rating"]
+        if type(rating) is not int or rating not in range(6):
+            raise cls._semantic_error("editorial rating")
+        label = row["editorial_label"]
+        if label is not None and (type(label) is not str or label not in cls._EDITORIAL_LABELS):
+            raise cls._semantic_error("editorial label")
+        cls._bounded_text(row["editorial_version"], maximum=64)
+
+    @classmethod
     def _validate_frame_row(cls, row: sqlite3.Row) -> None:
         cls._validate_frame_paths(row)
         cls._identity_integer(row["source_device"], allow_zero=True)
@@ -945,6 +1023,7 @@ class CurationIndex:
         cls._positive_dimension(row["preview_width"])
         cls._positive_dimension(row["preview_height"])
         cls._validate_frame_metadata(row)
+        cls._validate_frame_editorial(row)
 
         writable = row["writable"]
         if type(writable) is not int or writable not in {0, 1}:
@@ -962,6 +1041,45 @@ class CurationIndex:
             count += 1
         return count
 
+    @staticmethod
+    def _has_keyword_table(connection: sqlite3.Connection) -> bool:
+        row = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'frame_keywords'"
+        ).fetchone()
+        return row is not None
+
+    @classmethod
+    def _validate_keyword_rows(cls, connection: sqlite3.Connection) -> None:
+        if not cls._has_keyword_table(connection):
+            return
+        keyword_columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(frame_keywords)").fetchall()
+        }
+        if keyword_columns != cls._KEYWORD_COLUMNS:
+            raise CacheConfigurationError("Keyword index schema is incompatible")
+        counts: dict[str, int] = defaultdict(int)
+        seen: set[tuple[str, str]] = set()
+        for row in connection.execute(
+            "SELECT frame_id, keyword, keyword_casefold, ordinal FROM frame_keywords "
+            "ORDER BY frame_id, ordinal"
+        ):
+            frame_id = cls._bounded_text(row["frame_id"], maximum=24)
+            assert frame_id is not None
+            keyword = cls._bounded_keyword(row["keyword"])
+            key = cls._bounded_text(row["keyword_casefold"], maximum=cls._MAX_KEYWORD_CHARACTERS)
+            if key != cls._keyword_key(keyword):
+                raise cls._semantic_error("keyword casefold")
+            ordinal = row["ordinal"]
+            if type(ordinal) is not int or ordinal < 0:
+                raise cls._semantic_error("keyword ordinal")
+            identity = (frame_id, key)
+            if identity in seen:
+                raise cls._semantic_error("keyword duplicate")
+            seen.add(identity)
+            counts[frame_id] += 1
+            if counts[frame_id] > cls._MAX_KEYWORDS_PER_FRAME:
+                raise cls._semantic_error("keyword count")
+
     def _validate_snapshot(self, path: Path, *, allow_legacy: bool) -> int:
         self._validate_index_inode(path, required=True)
         self._reject_auxiliary_files(path)
@@ -978,7 +1096,7 @@ class CurationIndex:
             metadata_columns = {
                 row[1] for row in connection.execute("PRAGMA table_info(index_metadata)").fetchall()
             }
-            if frame_columns != self._FRAME_COLUMNS or metadata_columns != self._METADATA_COLUMNS:
+            if metadata_columns != self._METADATA_COLUMNS:
                 raise CacheConfigurationError("Index schema is incompatible")
 
             metadata = {
@@ -997,16 +1115,29 @@ class CurationIndex:
             state = metadata.get("snapshot_state")
             has_snapshot_markers = version is not None or state is not None
             if has_snapshot_markers:
-                if version != self._FORMAT_VERSION or state != "complete":
-                    raise CacheConfigurationError("Index snapshot is incomplete or unsupported")
-                if connection.execute("PRAGMA user_version").fetchone()[0] != int(
-                    self._FORMAT_VERSION
+                if state != "complete" or version not in (
+                    self._SUPPORTED_FORMAT_VERSIONS | self._SYNC_REQUIRED_FORMAT_VERSIONS
                 ):
+                    raise CacheConfigurationError("Index snapshot is incomplete or unsupported")
+                if connection.execute("PRAGMA user_version").fetchone()[0] != int(version):
                     raise CacheConfigurationError("Index user version is incompatible")
+                if version in self._SYNC_REQUIRED_FORMAT_VERSIONS:
+                    raise _SyncRequiredSnapshot(
+                        "Snapshot predates the independent xmpDM:good field"
+                    )
+                if version not in self._SUPPORTED_FORMAT_VERSIONS:
+                    raise CacheConfigurationError("Index snapshot is incomplete or unsupported")
+                if not self._has_keyword_table(connection):
+                    raise _SyncRequiredSnapshot("Keyword index table is missing")
             elif not allow_legacy:
                 raise CacheConfigurationError("New index snapshot is missing completion markers")
 
-            return self._validate_frame_rows(connection)
+            if frame_columns != self._FRAME_COLUMNS:
+                raise CacheConfigurationError("Index schema is incompatible")
+
+            frame_count = self._validate_frame_rows(connection)
+            self._validate_keyword_rows(connection)
+            return frame_count
         finally:
             connection.close()
 
@@ -1032,6 +1163,11 @@ class CurationIndex:
             self.snapshot_photo_count = 0
             LOGGER.warning("Photo index snapshot was not loaded: %s", exc)
             return
+        except _SyncRequiredSnapshot as exc:
+            self.snapshot_state = "sync-required"
+            self.snapshot_photo_count = 0
+            LOGGER.warning("Photo index snapshot requires synchronization: %s", exc)
+            return
         except (CacheConfigurationError, OSError, sqlite3.DatabaseError) as exc:
             self.snapshot_state = "invalid"
             self.snapshot_photo_count = 0
@@ -1040,6 +1176,12 @@ class CurationIndex:
 
         self.snapshot_state = "ready"
         self.snapshot_photo_count = photo_count
+
+    def mark_sync_required(self, reason: str) -> None:
+        with self._publication_lock:
+            self.snapshot_state = "sync-required"
+            self.snapshot_photo_count = 0
+        LOGGER.warning("Photo index snapshot requires synchronization: %s", reason)
 
     def _read(
         self,
@@ -1109,6 +1251,11 @@ class CurationIndex:
                 metadata_height INTEGER,
                 metadata_status TEXT NOT NULL DEFAULT 'missing',
                 metadata_error TEXT,
+                editorial_flag TEXT NOT NULL DEFAULT 'unflagged',
+                editorial_good INTEGER,
+                editorial_rating INTEGER NOT NULL DEFAULT 0,
+                editorial_label TEXT,
+                editorial_version TEXT NOT NULL DEFAULT 'missing',
                 writable INTEGER NOT NULL,
                 issue TEXT
             )
@@ -1118,7 +1265,41 @@ class CurationIndex:
             "CREATE INDEX frames_folder_order ON frames(folder, stem COLLATE NOCASE, id)"
         )
         connection.execute(
+            "CREATE INDEX frames_global_order ON frames("
+            "metadata_captured_at DESC, folder COLLATE NOCASE DESC, stem COLLATE NOCASE DESC, id DESC)"
+        )
+        connection.execute(
+            "CREATE INDEX frames_editorial_filters ON frames("
+            "editorial_flag, editorial_rating, editorial_label)"
+        )
+        connection.execute(
+            "CREATE INDEX frames_metadata_filters ON frames("
+            "metadata_camera_make, metadata_camera_model, metadata_lens)"
+        )
+        connection.execute(
             "CREATE TABLE index_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        cls._create_keyword_schema(connection)
+
+    @classmethod
+    def _create_keyword_schema(cls, connection: sqlite3.Connection) -> None:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS frame_keywords (
+                frame_id TEXT NOT NULL,
+                keyword TEXT NOT NULL,
+                keyword_casefold TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                PRIMARY KEY (frame_id, keyword_casefold),
+                FOREIGN KEY (frame_id) REFERENCES frames(id) ON DELETE CASCADE
+            )
+            """
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS frame_keywords_exact ON frame_keywords(keyword)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS frame_keywords_casefold ON frame_keywords(keyword_casefold)"
         )
 
     @staticmethod
@@ -1152,9 +1333,30 @@ class CurationIndex:
             frame.metadata.height,
             frame.metadata.status,
             frame.metadata.error,
+            frame.editorial.flag.value,
+            None if frame.editorial.good is None else int(frame.editorial.good),
+            frame.editorial.rating,
+            frame.editorial.label,
+            frame.editorial.version,
             int(frame.writable),
             frame.issue,
         )
+
+    @classmethod
+    def _keyword_values(cls, frame: PhotoFrame) -> list[tuple[object, ...]]:
+        return cls._keyword_rows(frame.id, frame.editorial.keywords)
+
+    @classmethod
+    def _keyword_rows(cls, photo_id: str, keywords: tuple[str, ...]) -> list[tuple[object, ...]]:
+        rows = []
+        seen: set[str] = set()
+        for ordinal, keyword in enumerate(keywords):
+            key = cls._keyword_key(keyword)
+            if key in seen:
+                continue
+            seen.add(key)
+            rows.append((photo_id, keyword, key, ordinal))
+        return rows
 
     def _create_staging_file(self) -> Path:
         flags = (
@@ -1193,12 +1395,23 @@ class CurationIndex:
                      metadata_lens, metadata_focal_length, metadata_aperture,
                      metadata_exposure_seconds, metadata_iso, metadata_latitude,
                      metadata_longitude, metadata_width, metadata_height,
-                     metadata_status, metadata_error, writable, issue)
+                     metadata_status, metadata_error, editorial_flag, editorial_good,
+                     editorial_rating, editorial_label, editorial_version, writable, issue)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [self._frame_values(frame) for frame in frames],
             )
+            keyword_rows = [row for frame in frames for row in self._keyword_values(frame)]
+            if keyword_rows:
+                connection.executemany(
+                    """
+                    INSERT INTO frame_keywords
+                        (frame_id, keyword, keyword_casefold, ordinal)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    keyword_rows,
+                )
             metadata = [
                 ("format_version", self._FORMAT_VERSION),
                 ("snapshot_state", "complete"),
@@ -1376,21 +1589,26 @@ class CurationIndex:
 
     @classmethod
     def frame_version(cls, frame: PhotoFrame) -> str:
-        return cls._values_version(cls._frame_values(frame))
+        return cls._values_version(cls._frame_values(frame) + (frame.editorial.keywords,))
 
     def snapshot_versions(self) -> dict[str, str] | None:
         if not self.snapshot_ready:
             return {} if self.snapshot_state == "missing" else None
         columns = ", ".join(self._FRAME_VALUE_COLUMNS)
-        rows = self._read(
-            lambda connection: connection.execute(f"SELECT {columns} FROM frames").fetchall(),
-            None,
-        )
-        if rows is None:
+
+        def read(connection: sqlite3.Connection):
+            rows = connection.execute(f"SELECT {columns} FROM frames").fetchall()
+            keywords = self._keywords_for_ids(connection, [row["id"] for row in rows])
+            return rows, keywords
+
+        result = self._read(read, None)
+        if result is None:
             return None
+        rows, keywords = result
         return {
             row["id"]: self._values_version(
                 tuple(row[column] for column in self._FRAME_VALUE_COLUMNS)
+                + (keywords.get(row["id"], ()),)
             )
             for row in rows
         }
@@ -1439,6 +1657,8 @@ class CurationIndex:
         self,
         frames: list[PhotoFrame],
         observer: Callable[[str], None] | None = None,
+        *,
+        observed_editorial_revision: int | None = None,
     ) -> None:
         self._reject_unresolved_previous_snapshots(self.database_path)
         staging_path = self._create_staging_file()
@@ -1451,12 +1671,17 @@ class CurationIndex:
             photo_count = self._validate_snapshot(staging_path, allow_legacy=False)
             self._fsync_file(staging_path)
             with self._publication_lock:
+                if observed_editorial_revision is not None:
+                    self._replay_editorial_updates(
+                        staging_path,
+                        observed_editorial_revision,
+                    )
                 self._publish_staging_snapshot(staging_path, photo_count, observer)
         finally:
             self._remove_staging_files(staging_path)
 
     @staticmethod
-    def _to_frame(row: sqlite3.Row) -> PhotoFrame:
+    def _to_frame(row: sqlite3.Row, keywords: tuple[str, ...] = ()) -> PhotoFrame:
         return PhotoFrame(
             id=row["id"],
             folder=row["folder"],
@@ -1488,18 +1713,398 @@ class CurationIndex:
                 status=row["metadata_status"],
                 error=row["metadata_error"],
             ),
+            editorial=EditorialState(
+                flag=Flag(row["editorial_flag"]),
+                good=(None if row["editorial_good"] is None else bool(row["editorial_good"])),
+                rating=row["editorial_rating"],
+                label=row["editorial_label"],
+                version=row["editorial_version"],
+                keywords=keywords,
+            ),
             writable=bool(row["writable"]),
             issue=row["issue"],
         )
 
-    def get(self, photo_id: str) -> PhotoFrame | None:
-        row = self._read(
-            lambda connection: connection.execute(
-                "SELECT * FROM frames WHERE id = ?", (photo_id,)
-            ).fetchone(),
-            None,
+    @classmethod
+    def _keywords_for_ids(
+        cls,
+        connection: sqlite3.Connection,
+        frame_ids: list[str],
+    ) -> dict[str, tuple[str, ...]]:
+        if not frame_ids or not cls._has_keyword_table(connection):
+            return {}
+        grouped: dict[str, list[str]] = defaultdict(list)
+        for start in range(0, len(frame_ids), _SQL_ID_CHUNK):
+            chunk = frame_ids[start : start + _SQL_ID_CHUNK]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = connection.execute(
+                "SELECT frame_id, keyword FROM frame_keywords "
+                f"WHERE frame_id IN ({placeholders}) ORDER BY frame_id, ordinal",
+                chunk,
+            ).fetchall()
+            for row in rows:
+                grouped[row["frame_id"]].append(row["keyword"])
+        return {frame_id: tuple(values) for frame_id, values in grouped.items()}
+
+    @classmethod
+    def _rows_with_keywords(
+        cls,
+        connection: sqlite3.Connection,
+        sql: str,
+        parameters: tuple[object, ...] | list[object] = (),
+    ) -> list[tuple[sqlite3.Row, tuple[str, ...]]]:
+        rows = connection.execute(sql, parameters).fetchall()
+        keywords = cls._keywords_for_ids(connection, [row["id"] for row in rows])
+        return [(row, keywords.get(row["id"], ())) for row in rows]
+
+    @staticmethod
+    def _camera_label(make: str | None, model: str | None) -> str | None:
+        metadata = PhotoMetadata(camera_make=make, camera_model=model)
+        return metadata.camera
+
+    @staticmethod
+    def _like_pattern(value: str) -> str:
+        escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        return f"%{escaped}%"
+
+    @staticmethod
+    def _camera_expression() -> str:
+        return (
+            "CASE "
+            "WHEN metadata_camera_make IS NOT NULL AND metadata_camera_model IS NOT NULL "
+            "AND lower(metadata_camera_model) LIKE lower(metadata_camera_make) || '%' "
+            "THEN metadata_camera_model "
+            "WHEN metadata_camera_make IS NOT NULL AND metadata_camera_model IS NOT NULL "
+            "THEN metadata_camera_make || ' ' || metadata_camera_model "
+            "ELSE COALESCE(metadata_camera_model, metadata_camera_make) END"
         )
-        return self._to_frame(row) if row is not None else None
+
+    @classmethod
+    def _query_where(cls, query: FrameQuery) -> tuple[str, list[object]]:
+        clauses: list[str] = []
+        parameters: list[object] = []
+        if query.search:
+            pattern = cls._like_pattern(query.search)
+            clauses.append(
+                "(stem LIKE ? ESCAPE '\\' COLLATE NOCASE "
+                "OR raw_rel LIKE ? ESCAPE '\\' COLLATE NOCASE "
+                "OR jpeg_rel LIKE ? ESCAPE '\\' COLLATE NOCASE "
+                "OR metadata_camera_make LIKE ? ESCAPE '\\' COLLATE NOCASE "
+                "OR metadata_camera_model LIKE ? ESCAPE '\\' COLLATE NOCASE "
+                "OR metadata_lens LIKE ? ESCAPE '\\' COLLATE NOCASE)"
+            )
+            parameters.extend([pattern] * 6)
+        if query.keyword:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM frame_keywords "
+                "WHERE frame_keywords.frame_id = frames.id "
+                "AND frame_keywords.keyword_casefold = ?)"
+            )
+            parameters.append(cls._keyword_key(query.keyword))
+        if query.start_date:
+            clauses.append(
+                "metadata_captured_at IS NOT NULL AND substr(metadata_captured_at, 1, 10) >= ?"
+            )
+            parameters.append(query.start_date)
+        if query.end_date:
+            clauses.append(
+                "metadata_captured_at IS NOT NULL AND substr(metadata_captured_at, 1, 10) <= ?"
+            )
+            parameters.append(query.end_date)
+        if query.flag:
+            clauses.append("editorial_flag = ?")
+            parameters.append(query.flag)
+        if query.camera:
+            clauses.append(f"{cls._camera_expression()} = ?")
+            parameters.append(query.camera)
+        if query.lens:
+            clauses.append("metadata_lens = ?")
+            parameters.append(query.lens)
+        if query.min_rating is not None:
+            clauses.append("editorial_rating >= ?")
+            parameters.append(query.min_rating)
+        if query.gps == "present":
+            clauses.append("metadata_latitude IS NOT NULL AND metadata_longitude IS NOT NULL")
+        elif query.gps == "missing":
+            clauses.append("metadata_latitude IS NULL AND metadata_longitude IS NULL")
+        return (
+            (" WHERE " + " AND ".join(f"({clause})" for clause in clauses), parameters)
+            if clauses
+            else ("", parameters)
+        )
+
+    @staticmethod
+    def _global_order() -> str:
+        return (
+            "metadata_captured_at IS NULL, metadata_captured_at DESC, "
+            "folder COLLATE NOCASE DESC, stem COLLATE NOCASE DESC, id DESC"
+        )
+
+    def query_frames(self, query: FrameQuery, page: int, page_size: int) -> list[PhotoFrame]:
+        offset = (page - 1) * page_size
+        where, parameters = self._query_where(query)
+
+        def read(connection: sqlite3.Connection):
+            if query.keyword and not self._has_keyword_table(connection):
+                return []
+            return self._rows_with_keywords(
+                connection,
+                f"SELECT * FROM frames{where} ORDER BY {self._global_order()} LIMIT ? OFFSET ?",
+                (*parameters, page_size, offset),
+            )
+
+        rows = self._read(read, [])
+        return [self._to_frame(row, keywords) for row, keywords in rows]
+
+    def query_count(self, query: FrameQuery) -> int:
+        where, parameters = self._query_where(query)
+
+        def read(connection: sqlite3.Connection):
+            if query.keyword and not self._has_keyword_table(connection):
+                return None
+            return connection.execute(
+                f"SELECT COUNT(*) AS count FROM frames{where}", parameters
+            ).fetchone()
+
+        row = self._read(read, None)
+        return 0 if row is None else int(row["count"])
+
+    def query_neighbors(
+        self, frame: PhotoFrame, query: FrameQuery
+    ) -> tuple[PhotoFrame | None, PhotoFrame | None]:
+        where, parameters = self._query_where(query)
+        filtered = f"SELECT *, ROW_NUMBER() OVER (ORDER BY {self._global_order()}) AS rn FROM frames{where}"
+
+        def read(connection: sqlite3.Connection):
+            if query.keyword and not self._has_keyword_table(connection):
+                return None, None
+            current = connection.execute(
+                f"WITH filtered AS ({filtered}) SELECT rn FROM filtered WHERE id = ?",
+                (*parameters, frame.id),
+            ).fetchone()
+            if current is None:
+                return None, None
+            previous_rows = self._rows_with_keywords(
+                connection,
+                f"WITH filtered AS ({filtered}) SELECT * FROM filtered WHERE rn = ? LIMIT 1",
+                (*parameters, current["rn"] - 1),
+            )
+            next_rows = self._rows_with_keywords(
+                connection,
+                f"WITH filtered AS ({filtered}) SELECT * FROM filtered WHERE rn = ? LIMIT 1",
+                (*parameters, current["rn"] + 1),
+            )
+            return (previous_rows[0] if previous_rows else None), (
+                next_rows[0] if next_rows else None
+            )
+
+        rows = self._read(read, (None, None))
+        previous = self._to_frame(*rows[0]) if rows[0] is not None else None
+        following = self._to_frame(*rows[1]) if rows[1] is not None else None
+        return previous, following
+
+    def filter_options(self) -> tuple[list[str], list[str]]:
+        def read(connection: sqlite3.Connection):
+            camera_rows = connection.execute(
+                "SELECT metadata_camera_make, metadata_camera_model FROM frames "
+                "WHERE metadata_camera_make IS NOT NULL OR metadata_camera_model IS NOT NULL "
+                "GROUP BY metadata_camera_make, metadata_camera_model "
+                "ORDER BY metadata_camera_make COLLATE NOCASE, metadata_camera_model COLLATE NOCASE "
+                "LIMIT 200"
+            ).fetchall()
+            lens_rows = connection.execute(
+                "SELECT metadata_lens FROM frames WHERE metadata_lens IS NOT NULL "
+                "GROUP BY metadata_lens ORDER BY metadata_lens COLLATE NOCASE LIMIT 200"
+            ).fetchall()
+            return camera_rows, lens_rows
+
+        camera_rows, lens_rows = self._read(read, ([], []))
+        cameras = sorted(
+            {
+                label
+                for row in camera_rows
+                if (
+                    label := self._camera_label(
+                        row["metadata_camera_make"], row["metadata_camera_model"]
+                    )
+                )
+            },
+            key=str.casefold,
+        )
+        lenses = [row["metadata_lens"] for row in lens_rows]
+        return cameras, lenses
+
+    def keyword_options(self, search: str | None = None, limit: int = 200) -> list[str]:
+        bounded_limit = max(1, min(500, int(limit)))
+
+        def read(connection: sqlite3.Connection):
+            if not self._has_keyword_table(connection):
+                return []
+            if search:
+                key = self._keyword_key(search)
+                upper_bound = f"{key}\U0010ffff"
+                return connection.execute(
+                    "SELECT keyword FROM frame_keywords "
+                    "WHERE keyword_casefold >= ? AND keyword_casefold < ? "
+                    "GROUP BY keyword_casefold ORDER BY keyword_casefold LIMIT ?",
+                    (key, upper_bound, bounded_limit),
+                ).fetchall()
+            return connection.execute(
+                "SELECT keyword FROM frame_keywords GROUP BY keyword_casefold "
+                "ORDER BY keyword_casefold LIMIT ?",
+                (bounded_limit,),
+            ).fetchall()
+
+        rows = self._read(read, [])
+        return [row["keyword"] for row in rows]
+
+    def date_filter_options(self) -> DateFilterOptions:
+        def read(connection: sqlite3.Connection):
+            year_rows = connection.execute(
+                "SELECT CAST(substr(metadata_captured_at, 1, 4) AS INTEGER) AS year, "
+                "COUNT(*) AS count FROM frames WHERE metadata_captured_at IS NOT NULL "
+                "GROUP BY year ORDER BY year DESC LIMIT 200"
+            ).fetchall()
+            month_rows = connection.execute(
+                "SELECT CAST(substr(metadata_captured_at, 1, 4) AS INTEGER) AS year, "
+                "CAST(substr(metadata_captured_at, 6, 2) AS INTEGER) AS month, "
+                "COUNT(*) AS count FROM frames WHERE metadata_captured_at IS NOT NULL "
+                "GROUP BY year, month ORDER BY year DESC, month DESC LIMIT 2400"
+            ).fetchall()
+            day_rows = connection.execute(
+                "SELECT CAST(substr(metadata_captured_at, 1, 4) AS INTEGER) AS year, "
+                "CAST(substr(metadata_captured_at, 6, 2) AS INTEGER) AS month, "
+                "CAST(substr(metadata_captured_at, 9, 2) AS INTEGER) AS day, "
+                "COUNT(*) AS count FROM frames WHERE metadata_captured_at IS NOT NULL "
+                "GROUP BY year, month, day ORDER BY year DESC, month DESC, day DESC LIMIT 8000"
+            ).fetchall()
+            return year_rows, month_rows, day_rows
+
+        year_rows, month_rows, day_rows = self._read(read, ([], [], []))
+        months_by_year: dict[int, list[tuple[int, int]]] = defaultdict(list)
+        for row in month_rows:
+            months_by_year[int(row["year"])].append((int(row["month"]), int(row["count"])))
+        days_by_month: dict[tuple[int, int], list[tuple[int, int]]] = defaultdict(list)
+        for row in day_rows:
+            key = (int(row["year"]), int(row["month"]))
+            days_by_month[key].append((int(row["day"]), int(row["count"])))
+        return DateFilterOptions(
+            years=tuple((int(row["year"]), int(row["count"])) for row in year_rows),
+            months_by_year={key: tuple(value) for key, value in months_by_year.items()},
+            days_by_month={key: tuple(value) for key, value in days_by_month.items()},
+        )
+
+    def observe_editorial_revision(self) -> int:
+        with self._publication_lock:
+            return self._editorial_revision
+
+    @classmethod
+    def _write_editorial_state(
+        cls,
+        connection: sqlite3.Connection,
+        photo_id: str,
+        state: EditorialState,
+    ) -> bool:
+        updated = connection.execute(
+            "UPDATE frames SET editorial_flag = ?, editorial_good = ?, "
+            "editorial_rating = ?, editorial_label = ?, editorial_version = ? WHERE id = ?",
+            (
+                state.flag.value,
+                None if state.good is None else int(state.good),
+                state.rating,
+                state.label,
+                state.version,
+                photo_id,
+            ),
+        )
+        if updated.rowcount != 1:
+            return False
+        connection.execute("DELETE FROM frame_keywords WHERE frame_id = ?", (photo_id,))
+        keyword_rows = cls._keyword_rows(photo_id, state.keywords)
+        if keyword_rows:
+            connection.executemany(
+                "INSERT INTO frame_keywords "
+                "(frame_id, keyword, keyword_casefold, ordinal) VALUES (?, ?, ?, ?)",
+                keyword_rows,
+            )
+        return True
+
+    def _replay_editorial_updates(self, staging_path: Path, observed_revision: int) -> None:
+        updates = [
+            (photo_id, state)
+            for photo_id, (revision, state) in self._editorial_updates.items()
+            if revision > observed_revision
+        ]
+        if not updates:
+            return
+        self._validate_index_inode(staging_path, required=True)
+        self._reject_auxiliary_files(staging_path)
+        connection = self._connect_path(staging_path, "rw")
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            self._create_keyword_schema(connection)
+            for photo_id, state in updates:
+                self._write_editorial_state(connection, photo_id, state)
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+        self._reject_auxiliary_files(staging_path)
+        self._fsync_file(staging_path)
+
+    def update_editorial_state(self, photo_id: str, state: EditorialState) -> None:
+        if not self.snapshot_ready:
+            raise CacheConfigurationError("Snapshot is not ready for editorial updates")
+        with self._publication_lock:
+            self._validate_index_inode(self.database_path, required=True)
+            self._reject_auxiliary_files(self.database_path)
+            connection = self._connect_path(self.database_path, "rw")
+            try:
+                connection.execute("PRAGMA synchronous=FULL")
+                self._create_keyword_schema(connection)
+                if not self._write_editorial_state(connection, photo_id, state):
+                    raise CacheConfigurationError("Edited frame is missing from the snapshot")
+                connection.commit()
+                self._editorial_revision += 1
+                self._editorial_updates[photo_id] = (self._editorial_revision, state)
+            except Exception:
+                connection.rollback()
+                self.snapshot_state = "sync-required"
+                self.snapshot_photo_count = 0
+                raise
+            finally:
+                connection.close()
+
+    def get(self, photo_id: str) -> PhotoFrame | None:
+        rows = self._read(
+            lambda connection: self._rows_with_keywords(
+                connection,
+                "SELECT * FROM frames WHERE id = ?",
+                (photo_id,),
+            ),
+            [],
+        )
+        return self._to_frame(*rows[0]) if rows else None
+
+    def get_many(self, photo_ids: tuple[str, ...]) -> dict[str, PhotoFrame]:
+        if not photo_ids:
+            return {}
+        frames: dict[str, PhotoFrame] = {}
+        for start in range(0, len(photo_ids), _SQL_ID_CHUNK):
+            chunk = photo_ids[start : start + _SQL_ID_CHUNK]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._read(
+                lambda connection, chunk=chunk, placeholders=placeholders: self._rows_with_keywords(
+                    connection,
+                    f"SELECT * FROM frames WHERE id IN ({placeholders})",
+                    chunk,
+                ),
+                [],
+            )
+            frames.update({row["id"]: self._to_frame(row, keywords) for row, keywords in rows})
+        return frames
 
     def folders(self) -> list[tuple[str, int]]:
         rows = self._read(
@@ -1514,14 +2119,15 @@ class CurationIndex:
     def list_frames(self, folder: str, page: int, page_size: int) -> list[PhotoFrame]:
         offset = (page - 1) * page_size
         rows = self._read(
-            lambda connection: connection.execute(
+            lambda connection: self._rows_with_keywords(
+                connection,
                 "SELECT * FROM frames WHERE folder = ? "
                 "ORDER BY stem COLLATE NOCASE, id LIMIT ? OFFSET ?",
                 (folder, page_size, offset),
-            ).fetchall(),
+            ),
             [],
         )
-        return [self._to_frame(row) for row in rows]
+        return [self._to_frame(row, keywords) for row, keywords in rows]
 
     def count(self, folder: str) -> int:
         row = self._read(
@@ -1536,7 +2142,8 @@ class CurationIndex:
 
     def neighbors(self, frame: PhotoFrame) -> tuple[PhotoFrame | None, PhotoFrame | None]:
         def query(connection: sqlite3.Connection):
-            previous_row = connection.execute(
+            previous_rows = self._rows_with_keywords(
+                connection,
                 """
                 SELECT * FROM frames
                 WHERE folder = ? AND (stem COLLATE NOCASE < ? COLLATE NOCASE
@@ -1544,8 +2151,9 @@ class CurationIndex:
                 ORDER BY stem COLLATE NOCASE DESC, id DESC LIMIT 1
                 """,
                 (frame.folder, frame.stem, frame.stem, frame.id),
-            ).fetchone()
-            next_row = connection.execute(
+            )
+            next_rows = self._rows_with_keywords(
+                connection,
                 """
                 SELECT * FROM frames
                 WHERE folder = ? AND (stem COLLATE NOCASE > ? COLLATE NOCASE
@@ -1553,10 +2161,12 @@ class CurationIndex:
                 ORDER BY stem COLLATE NOCASE, id LIMIT 1
                 """,
                 (frame.folder, frame.stem, frame.stem, frame.id),
-            ).fetchone()
-            return previous_row, next_row
+            )
+            return (previous_rows[0] if previous_rows else None), (
+                next_rows[0] if next_rows else None
+            )
 
         rows = self._read(query, (None, None))
-        previous = self._to_frame(rows[0]) if rows[0] is not None else None
-        following = self._to_frame(rows[1]) if rows[1] is not None else None
+        previous = self._to_frame(*rows[0]) if rows[0] is not None else None
+        following = self._to_frame(*rows[1]) if rows[1] is not None else None
         return previous, following

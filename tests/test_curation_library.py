@@ -3,6 +3,7 @@ from __future__ import annotations
 import errno
 import os
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -10,9 +11,11 @@ from unittest.mock import patch
 import pytest
 from PIL import Image
 
+from phototool_curation.domain import EditorialState, Flag
 from phototool_curation.library import (
     CacheConfigurationError,
     CurationIndex,
+    FrameQuery,
     LibraryBoundary,
     LibrarySecurityError,
     prepare_cache_directory,
@@ -345,6 +348,143 @@ def test_rebuild_reports_staged_validation_before_atomic_publication(
     assert phases == ["building_snapshot", "validating", "publishing"]
     assert index.snapshot_ready
     assert index.list_frames(".", 1, 24) == frames
+
+
+def test_keyword_index_uses_normalized_table_and_composes_with_filters(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    old = library / "OLD.JPG"
+    plain = library / "PLAIN.JPG"
+    old.write_bytes(jpeg_bytes)
+    plain.write_bytes(jpeg_bytes)
+    boundary = LibraryBoundary(library)
+    frames = scan_library(boundary)
+    old_frame = next(frame for frame in frames if frame.stem == "OLD")
+    plain_frame = next(frame for frame in frames if frame.stem == "PLAIN")
+    frames = [
+        old_frame.__class__(
+            **{
+                **{field: getattr(old_frame, field) for field in old_frame.__dataclass_fields__},
+                "editorial": EditorialState(
+                    flag=old_frame.editorial.flag,
+                    rating=2,
+                    label=None,
+                    version="keyword-test",
+                    keywords=("old-cars", "Projetos|Carros antigos"),
+                ),
+            }
+        ),
+        plain_frame,
+    ]
+    index = CurationIndex(cache / "curation.sqlite3", library_identity=boundary.identity)
+
+    index.rebuild(frames)
+
+    by_keyword = index.query_frames(FrameQuery(keyword="old-cars", min_rating=2), 1, 24)
+    by_casefold_keyword = index.query_frames(FrameQuery(keyword="OLD-CARS", min_rating=2), 1, 24)
+    assert [frame.display_name for frame in by_keyword] == ["OLD.JPG"]
+    assert [frame.display_name for frame in by_casefold_keyword] == ["OLD.JPG"]
+    assert by_keyword[0].editorial.keywords == ("old-cars", "Projetos|Carros antigos")
+    assert index.keyword_options() == ["old-cars", "Projetos|Carros antigos"]
+    assert index.keyword_options(search="pro") == ["Projetos|Carros antigos"]
+    assert index.keyword_options(search="z") == []
+    with sqlite3.connect(cache / "curation.sqlite3") as connection:
+        connection.row_factory = sqlite3.Row
+        plan_rows = connection.execute(
+            "EXPLAIN QUERY PLAN SELECT frame_id FROM frame_keywords WHERE keyword_casefold = ?",
+            ("old-cars",),
+        ).fetchall()
+    assert any("frame_keywords_casefold" in row["detail"] for row in plan_rows)
+
+
+def test_index_resolves_selections_wider_than_one_sql_chunk(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    (library / "FIRST.JPG").write_bytes(jpeg_bytes)
+    (library / "SECOND.JPG").write_bytes(jpeg_bytes)
+    boundary = LibraryBoundary(library)
+    frames = scan_library(boundary)
+    index = CurationIndex(cache / "curation.sqlite3", library_identity=boundary.identity)
+
+    index.rebuild(frames)
+
+    real_ids = [frame.id for frame in frames]
+    selection = tuple([f"{value:024x}" for value in range(900)] + real_ids)
+    found = index.get_many(selection)
+
+    assert sorted(found) == sorted(real_ids)
+
+
+def test_index_preserves_good_independently_and_flag_filters_use_only_pick(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    for stem in ("GOOD_FALSE", "GOOD_TRUE", "PICK", "REJECT"):
+        (library / f"{stem}.JPG").write_bytes(jpeg_bytes)
+    boundary = LibraryBoundary(library)
+    by_stem = {frame.stem: frame for frame in scan_library(boundary)}
+    frames = [
+        replace(
+            by_stem["GOOD_FALSE"],
+            editorial=EditorialState(flag=Flag.UNFLAGGED, good=False),
+        ),
+        replace(
+            by_stem["GOOD_TRUE"],
+            editorial=EditorialState(flag=Flag.UNFLAGGED, good=True),
+        ),
+        replace(
+            by_stem["PICK"],
+            editorial=EditorialState(flag=Flag.PICK, good=False),
+        ),
+        replace(
+            by_stem["REJECT"],
+            editorial=EditorialState(flag=Flag.REJECT, good=True),
+        ),
+    ]
+    index = CurationIndex(cache / "curation.sqlite3", library_identity=boundary.identity)
+
+    index.rebuild(frames)
+
+    stored = {frame.stem: frame for frame in index.query_frames(FrameQuery(), 1, 24)}
+    assert stored["GOOD_FALSE"].editorial.good is False
+    assert stored["GOOD_TRUE"].editorial.good is True
+    assert stored["PICK"].editorial.good is False
+    assert stored["REJECT"].editorial.good is True
+    assert {frame.stem for frame in index.query_frames(FrameQuery(flag="pick"), 1, 24)} == {"PICK"}
+    assert {frame.stem for frame in index.query_frames(FrameQuery(flag="reject"), 1, 24)} == {
+        "REJECT"
+    }
+    assert {frame.stem for frame in index.query_frames(FrameQuery(flag="unflagged"), 1, 24)} == {
+        "GOOD_FALSE",
+        "GOOD_TRUE",
+    }
+
+
+def test_v2_snapshot_without_keyword_table_is_sync_required_without_stale_ready_state(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    (library / "LEGACY.JPG").write_bytes(jpeg_bytes)
+    boundary = LibraryBoundary(library)
+    index = CurationIndex(cache / "curation.sqlite3", library_identity=boundary.identity)
+    index.rebuild(scan_library(boundary))
+    database = cache / "curation.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute("DROP TABLE frame_keywords")
+        connection.execute("PRAGMA user_version=2")
+        connection.execute("UPDATE index_metadata SET value='2' WHERE key='format_version'")
+
+    legacy = CurationIndex(database, library_identity=boundary.identity)
+
+    assert not legacy.snapshot_ready
+    assert legacy.snapshot_state == "sync-required"
+    assert legacy.snapshot_photo_count == 0
+    assert legacy.list_frames(".", 1, 24) == []
+    assert legacy.query_frames(FrameQuery(keyword="old-cars"), 1, 24) == []
+    assert "versão anterior" in legacy.startup_message
+    assert "Sincronize a biblioteca" in legacy.startup_message
 
 
 def test_rebuild_orders_validation_staging_fsync_publication_and_directory_fsync(

@@ -86,6 +86,15 @@ wheels = [
 ]
 
 [[package]]
+name = "exiftoolpy"
+version = "1.8"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/e1/e6/3ad4e6fe73ab278e655bb43ba687a1e726e9586215f0077074252b1be1de/exiftoolpy-1.8.tar.gz", hash = "sha256:86b1efaa27fcf303a3ab84e170b97781e88e2abc7c30132049197dbcdfb8662a", size = 12848581, upload-time = "2024-12-21T08:37:41.653Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/96/60/7e18ccf66ee24c8929760bc0b415f5af39c304558a04452a60c4f113d2d2/exiftoolpy-1.8-py3-none-any.whl", hash = "sha256:23b98b088631d73b27c0bff699ca7255fa963662e7c11867be8582dbbcbeb7db", size = 14104104, upload-time = "2024-12-21T08:37:33.861Z" },
+]
+
+[[package]]
 name = "fastcore"
 version = "2.1.17"
 source = { registry = "https://pypi.org/simple" }
@@ -398,6 +407,7 @@ source = { editable = "." }
 dependencies = [
     { name = "blessed" },
     { name = "editor" },
+    { name = "exiftoolpy" },
     { name = "inquirer" },
     { name = "lxml" },
     { name = "markdown-it-py" },
@@ -427,6 +437,7 @@ dev = [
 requires-dist = [
     { name = "blessed", specifier = "==1.20.0" },
     { name = "editor", specifier = "==1.6.6" },
+    { name = "exiftoolpy", specifier = "==1.8" },
     { name = "inquirer", specifier = "==3.4.0" },
     { name = "lxml", specifier = ">=6.1.1" },
     { name = "markdown-it-py", specifier = "==3.0.0" },

@@ -4,6 +4,7 @@ import errno
 import os
 import threading
 import xml.etree.ElementTree as stdlib_etree
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,12 +12,20 @@ import pytest
 from lxml import etree
 
 from phototool_curation.domain import Flag, PhotoFrame
-from phototool_curation.library import LibraryBoundary, LibrarySecurityError, scan_library
+from phototool_curation.library import (
+    CurationIndex,
+    FrameQuery,
+    LibraryBoundary,
+    LibrarySecurityError,
+    scan_library,
+)
 from phototool_curation.xmp import (
     GOOD,
+    HIERARCHICAL_SUBJECT,
     LABEL,
     PICK,
     RATING,
+    SUBJECT,
     MalformedXMPError,
     UnsupportedXMPError,
     XMPConflictError,
@@ -25,6 +34,8 @@ from phototool_curation.xmp import (
 
 XMP_DM_NS = "http://ns.adobe.com/xmp/1.0/DynamicMedia/"
 XMP_NS = "http://ns.adobe.com/xap/1.0/"
+DC_NS = "http://purl.org/dc/elements/1.1/"
+LR_NS = "http://ns.adobe.com/lightroom/1.0/"
 RDF_NS = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 CRS_NS = "http://ns.adobe.com/camera-raw-settings/1.0/"
 CUSTOM_NS = "https://example.test/custom/"
@@ -72,6 +83,14 @@ def _values(data: bytes, qname: str) -> list[str]:
         if qname in description.attrib:
             values.append(description.attrib[qname])
         values.extend((child.text or "") for child in description if child.tag == qname)
+    return values
+
+
+def _array_values(data: bytes, qname: str) -> list[str]:
+    tree = etree.fromstring(data)
+    values: list[str] = []
+    for item in tree.findall(f".//{qname}/{{{RDF_NS}}}Bag/{{{RDF_NS}}}li"):
+        values.append(item.text or "")
     return values
 
 
@@ -211,33 +230,281 @@ def test_absent_zero_rating_does_not_create_a_sidecar(library_paths: tuple[Path,
     assert not sidecar.exists()
 
 
-@pytest.mark.parametrize(
-    ("pick", "good"),
-    [("1", "False"), ("0", "True"), (None, "False"), ("-1", None)],
-)
-def test_noncanonical_flag_combinations_fail_closed(
-    library_paths: tuple[Path, Path], pick: str | None, good: str | None
-):
-    library, _ = library_paths
-    attributes = []
+def _editorial_payload(
+    pick: str | None,
+    good: str | None,
+    *,
+    rating: str = "4",
+    label: str = "Green",
+    keyword: str = "existing-keyword",
+) -> bytes:
+    attributes = [f'xmp:Rating="{rating}"', f'xmp:Label="{label}"']
     if pick is not None:
         attributes.append(f'xmpDM:pick="{pick}"')
     if good is not None:
         attributes.append(f'xmpDM:good="{good}"')
-    contradictory = f"""<x:xmpmeta xmlns:x="adobe:ns:meta/">
+    return f"""<x:xmpmeta xmlns:x="adobe:ns:meta/">
  <rdf:RDF xmlns:rdf="{RDF_NS}"><rdf:Description rdf:about=""
- xmlns:xmp="{XMP_NS}" xmlns:xmpDM="{XMP_DM_NS}" {" ".join(attributes)}/></rdf:RDF>
+ xmlns:xmp="{XMP_NS}" xmlns:xmpDM="{XMP_DM_NS}" xmlns:dc="{DC_NS}"
+ xmlns:custom="{CUSTOM_NS}" custom:keep="unchanged" {" ".join(attributes)}>
+ <!--preserve-partial-flag-comment-->
+ <dc:subject><rdf:Bag><rdf:li>{keyword}</rdf:li></rdf:Bag></dc:subject>
+ </rdf:Description></rdf:RDF>
 </x:xmpmeta>""".encode()
-    frame, _, sidecar = _frame_with_sidecar(library, contradictory)
+
+
+@pytest.mark.parametrize(
+    ("good", "expected_good"),
+    [
+        pytest.param("False", False, id="good-false"),
+        pytest.param("True", True, id="good-true"),
+        pytest.param("false", False, id="good-lowercase-false"),
+        pytest.param("true", True, id="good-lowercase-true"),
+    ],
+)
+def test_good_only_is_independent_and_never_infers_a_flag(
+    library_paths: tuple[Path, Path], good: str, expected_good: bool
+):
+    library, _ = library_paths
+    frame, _, sidecar = _frame_with_sidecar(library, _editorial_payload(None, good))
     before = sidecar.read_bytes()
+
+    state = XMPStore(LibraryBoundary(library)).read(frame)
+
+    assert state.flag is Flag.UNFLAGGED
+    assert state.good is expected_good
+    assert state.flag_error is None
+    assert state.good_error is None
+    assert state.rating == 4
+    assert state.label == "Green"
+    assert state.keywords == ("existing-keyword",)
+    assert sidecar.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("pick", "good", "expected_flag", "expected_good"),
+    [
+        pytest.param("1", "False", Flag.PICK, False, id="pick-with-good-false"),
+        pytest.param("-1", "True", Flag.REJECT, True, id="reject-with-good-true"),
+        pytest.param("0", "True", Flag.UNFLAGGED, True, id="zero-with-good-true"),
+        pytest.param("0", "False", Flag.UNFLAGGED, False, id="zero-with-good-false"),
+    ],
+)
+def test_pick_is_the_only_flag_authority_without_cross_field_contradictions(
+    library_paths: tuple[Path, Path],
+    pick: str,
+    good: str,
+    expected_flag: Flag,
+    expected_good: bool,
+):
+    library, _ = library_paths
+    frame, _, sidecar = _frame_with_sidecar(library, _editorial_payload(pick, good))
+    before = sidecar.read_bytes()
+
+    state = XMPStore(LibraryBoundary(library)).read(frame)
+
+    assert state.flag is expected_flag
+    assert state.good is expected_good
+    assert state.flag_error is None
+    assert state.good_error is None
+    assert state.rating == 4
+    assert state.label == "Green"
+    assert state.keywords == ("existing-keyword",)
+    assert sidecar.read_bytes() == before
+
+
+def test_invalid_good_is_bounded_independently_from_valid_pick_and_other_fields(
+    library_paths: tuple[Path, Path],
+):
+    library, _ = library_paths
+    frame, _, sidecar = _frame_with_sidecar(library, _editorial_payload("1", "yes"))
+    before = sidecar.read_bytes()
+
+    state = XMPStore(LibraryBoundary(library)).read(frame)
+
+    assert state.flag is Flag.PICK
+    assert state.flag_error is None
+    assert state.good is None
+    assert state.good_error == "xmpDM:good is not an unambiguous XMP Boolean"
+    assert state.rating == 4
+    assert state.label == "Green"
+    assert state.keywords == ("existing-keyword",)
+    assert sidecar.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("pick", "good", "expected_flag", "expected_good", "expected_status"),
+    [
+        pytest.param(None, "False", Flag.UNFLAGGED, False, "canonical", id="good-false"),
+        pytest.param(None, "True", Flag.UNFLAGGED, True, "canonical", id="good-true"),
+        pytest.param("1", "true", Flag.PICK, True, "canonical", id="lowercase-good"),
+        pytest.param("1", None, Flag.PICK, None, "canonical", id="pick-only"),
+        pytest.param("-1", None, Flag.REJECT, None, "canonical", id="reject-only"),
+        pytest.param("+01", None, Flag.PICK, None, "compatible", id="equivalent-integer-lexeme"),
+    ],
+)
+def test_pick_and_good_are_read_independently(
+    library_paths: tuple[Path, Path],
+    pick: str | None,
+    good: str | None,
+    expected_flag: Flag,
+    expected_good: bool | None,
+    expected_status: str,
+):
+    library, _ = library_paths
+    frame, _, sidecar = _frame_with_sidecar(library, _editorial_payload(pick, good))
+    before = sidecar.read_bytes()
+
+    state = XMPStore(LibraryBoundary(library)).read(frame)
+
+    assert state.flag is expected_flag
+    assert state.good is expected_good
+    assert state.flag_status.value == expected_status
+    assert state.flag_error is None
+    assert state.good_error is None
+    assert state.rating == 4
+    assert state.label == "Green"
+    assert state.keywords == ("existing-keyword",)
+    assert sidecar.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("pick", "good", "expected_flag", "expected_good", "flag_error", "good_error"),
+    [
+        pytest.param(
+            "2",
+            "True",
+            Flag.UNKNOWN,
+            True,
+            "xmpDM:pick is not an unambiguous Lightroom flag value",
+            None,
+            id="unsupported-pick",
+        ),
+        pytest.param(
+            None,
+            "yes",
+            Flag.UNFLAGGED,
+            None,
+            None,
+            "xmpDM:good is not an unambiguous XMP Boolean",
+            id="unsupported-good",
+        ),
+    ],
+)
+def test_invalid_individual_flag_fields_are_bounded_without_hiding_other_fields(
+    library_paths: tuple[Path, Path],
+    pick: str | None,
+    good: str | None,
+    expected_flag: Flag,
+    expected_good: bool | None,
+    flag_error: str | None,
+    good_error: str | None,
+):
+    library, _ = library_paths
+    frame, _, sidecar = _frame_with_sidecar(library, _editorial_payload(pick, good))
+    before = sidecar.read_bytes()
+
+    state = XMPStore(LibraryBoundary(library)).read(frame)
+
+    assert state.flag is expected_flag
+    assert state.good is expected_good
+    assert state.flag_error == flag_error
+    assert state.good_error == good_error
+    assert state.rating == 4
+    assert state.label == "Green"
+    assert state.keywords == ("existing-keyword",)
+    assert sidecar.read_bytes() == before
+
+
+def test_rating_and_label_mutations_preserve_independent_flag_lexemes(
+    library_paths: tuple[Path, Path],
+):
+    library, _ = library_paths
+    frame, _, sidecar = _frame_with_sidecar(library, _editorial_payload("1", "False"))
     store = XMPStore(LibraryBoundary(library))
 
-    with pytest.raises(UnsupportedXMPError):
-        store.read(frame)
-    with pytest.raises(UnsupportedXMPError):
-        store.mutate(frame, "rating", 4)
+    after_rating = store.mutate(frame, "rating", 2)
+    after_label = store.mutate(frame, "label", "Yellow")
+    updated = sidecar.read_bytes()
 
-    assert sidecar.read_bytes() == before
+    assert after_rating.flag is Flag.PICK
+    assert after_rating.good is False
+    assert after_rating.rating == 2
+    assert after_label.flag is Flag.PICK
+    assert after_label.good is False
+    assert after_label.rating == 2
+    assert after_label.label == "Yellow"
+    assert _values(updated, PICK) == ["1"]
+    assert _values(updated, GOOD) == ["False"]
+    assert b'xmpDM:pick="1"' in updated
+    assert b'xmpDM:good="False"' in updated
+
+
+def test_keyword_roundtrip_preserves_untouched_legacy_flag_lexemes(
+    library_paths: tuple[Path, Path],
+):
+    library, _ = library_paths
+    payload = _editorial_payload(None, "False")
+    frame, raw, sidecar = _frame_with_sidecar(library, payload)
+    raw_before = raw.read_bytes()
+    store = XMPStore(LibraryBoundary(library))
+
+    state = store.mutate(frame, "keyword_add", "old-cars")
+    updated = sidecar.read_bytes()
+
+    assert state.flag is Flag.UNFLAGGED
+    assert state.good is False
+    assert state.flag_status.value == "canonical"
+    assert state.keywords == ("existing-keyword", "old-cars")
+    assert _values(updated, PICK) == []
+    assert _values(updated, GOOD) == ["False"]
+    assert b'xmpDM:good="False"' in updated
+    assert b"xmpDM:pick=" not in updated
+    assert b'custom:keep="unchanged"' in updated
+    assert b"preserve-partial-flag-comment" in updated
+    assert raw.read_bytes() == raw_before
+
+
+def test_keyword_roundtrip_preserves_lowercase_good_until_explicit_flag_action(
+    library_paths: tuple[Path, Path],
+):
+    library, _ = library_paths
+    frame, _, sidecar = _frame_with_sidecar(library, _editorial_payload("1", "true"))
+    store = XMPStore(LibraryBoundary(library))
+
+    after_keyword = store.mutate(frame, "keyword_add", "old-cars")
+    keyword_bytes = sidecar.read_bytes()
+    after_flag = store.mutate(frame, "flag", Flag.REJECT)
+    flag_bytes = sidecar.read_bytes()
+
+    assert after_keyword.flag is Flag.PICK
+    assert after_keyword.good is True
+    assert after_keyword.flag_status.value == "canonical"
+    assert _values(keyword_bytes, PICK) == ["1"]
+    assert _values(keyword_bytes, GOOD) == ["true"]
+    assert b'xmpDM:good="true"' in keyword_bytes
+    assert after_flag.flag is Flag.REJECT
+    assert after_flag.good is False
+    assert after_flag.flag_status.value == "canonical"
+    assert _values(flag_bytes, PICK) == ["-1"]
+    assert _values(flag_bytes, GOOD) == ["False"]
+
+
+def test_explicit_flag_action_applies_the_documented_authoring_contract(
+    library_paths: tuple[Path, Path],
+):
+    library, _ = library_paths
+    frame, _, sidecar = _frame_with_sidecar(library, _editorial_payload("1", "False"))
+
+    state = XMPStore(LibraryBoundary(library)).mutate(frame, "flag", Flag.PICK)
+
+    assert state.flag is Flag.PICK
+    assert state.good is True
+    assert state.flag_status.value == "canonical"
+    assert state.flag_error is None
+    assert state.good_error is None
+    assert _values(sidecar.read_bytes(), PICK) == ["1"]
+    assert _values(sidecar.read_bytes(), GOOD) == ["True"]
 
 
 @pytest.mark.parametrize("label", ["", "Blue", "Purple", "master", "arbitrary"])
@@ -287,6 +554,396 @@ def test_stdlib_xml_reader_independently_reads_written_contract(library_paths: t
     assert description.attrib[GOOD] == "True"
     assert description.attrib[RATING] == "3"
     assert description.attrib[LABEL] == "Red"
+
+
+def test_flat_keyword_add_writes_lightroom_compatible_arrays_and_preserves_unknowns(
+    library_paths: tuple[Path, Path],
+):
+    library, _ = library_paths
+    frame, raw, sidecar = _frame_with_sidecar(library)
+    before_raw = raw.read_bytes()
+    store = XMPStore(LibraryBoundary(library))
+
+    state = store.mutate(frame, "keyword_add", "  carros   antigos  ")
+    data = sidecar.read_bytes()
+    description = stdlib_etree.parse(sidecar).find(f".//{{{RDF_NS}}}Description")
+
+    assert state.keywords == ("carros antigos",)
+    assert _array_values(data, SUBJECT) == ["carros antigos"]
+    assert _array_values(data, HIERARCHICAL_SUBJECT) == ["carros antigos"]
+    assert description is not None
+    assert description.find(f".//{{{DC_NS}}}subject/{{{RDF_NS}}}Bag") is not None
+    assert description.find(f".//{{{LR_NS}}}hierarchicalSubject/{{{RDF_NS}}}Bag") is not None
+    assert b"keep-comment" in data
+    assert b"ToneCurveName2012" in data
+    assert raw.read_bytes() == before_raw
+
+
+def test_hierarchical_keyword_add_preserves_exact_path_without_inventing_flat_leaf(
+    library_paths: tuple[Path, Path],
+):
+    library, _ = library_paths
+    frame, _, sidecar = _frame_with_sidecar(library, sidecar=None)
+    store = XMPStore(LibraryBoundary(library))
+
+    state = store.mutate(frame, "keyword_add", "projetos | carros antigos | praia")
+    reloaded = XMPStore(LibraryBoundary(library)).read(frame)
+    data = sidecar.read_bytes()
+
+    assert state.keywords == ("projetos|carros antigos|praia",)
+    assert reloaded.keywords == state.keywords
+    assert _array_values(data, SUBJECT) == []
+    assert _array_values(data, HIERARCHICAL_SUBJECT) == ["projetos|carros antigos|praia"]
+    assert b"projetos|carros antigos|praia" in data
+
+
+def test_removing_added_hierarchy_preserves_preexisting_flat_keyword_same_leaf(
+    library_paths: tuple[Path, Path],
+):
+    library, _ = library_paths
+    keyword_xmp = f"""<?xml version="1.0" encoding="UTF-8"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="{RDF_NS}">
+  <rdf:Description rdf:about="" xmlns:dc="{DC_NS}" xmlns:lr="{LR_NS}"
+   xmlns:xmp="{XMP_NS}" xmlns:xmpDM="{XMP_DM_NS}" xmlns:crs="{CRS_NS}"
+   xmlns:custom="{CUSTOM_NS}" xmpDM:pick="0" crs:Exposure2012="+0.35"
+   custom:keep="unchanged">
+   <!--preserve-keyword-comment-->
+   <crs:ToneCurveName2012>Medium Contrast</crs:ToneCurveName2012>
+   <custom:payload custom:mode="opaque">preserve me</custom:payload>
+   <dc:subject><rdf:Bag>
+    <rdf:li>2025</rdf:li><rdf:li>ilha-grande</rdf:li><rdf:li>trip</rdf:li>
+   </rdf:Bag></dc:subject>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>""".encode()
+    frame, raw, sidecar = _frame_with_sidecar(library, keyword_xmp)
+    raw_before = raw.read_bytes()
+    store = XMPStore(LibraryBoundary(library))
+
+    added = store.mutate(frame, "keyword_add", "contexto|2025")
+    removed = store.mutate(frame, "keyword_remove", "contexto|2025")
+    data = sidecar.read_bytes()
+    root = etree.fromstring(data)
+    payload = root.find(f".//{{{CUSTOM_NS}}}payload")
+
+    assert added.keywords == ("2025", "ilha-grande", "trip", "contexto|2025")
+    assert removed.keywords == ("2025", "ilha-grande", "trip")
+    assert _array_values(data, SUBJECT) == ["2025", "ilha-grande", "trip"]
+    assert _array_values(data, HIERARCHICAL_SUBJECT) == []
+    assert root.find(f".//{{{CRS_NS}}}ToneCurveName2012").text == "Medium Contrast"
+    assert payload is not None
+    assert payload.attrib[f"{{{CUSTOM_NS}}}mode"] == "opaque"
+    assert b"preserve-keyword-comment" in data
+    assert raw.read_bytes() == raw_before
+
+
+def test_flat_keyword_with_same_leaf_hierarchy_remains_observable_and_indexed(
+    library_paths: tuple[Path, Path],
+):
+    library, cache = library_paths
+    keyword_xmp = f"""<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="{RDF_NS}">
+  <rdf:Description rdf:about="" xmlns:dc="{DC_NS}" xmlns:lr="{LR_NS}"
+   xmlns:xmp="{XMP_NS}" xmlns:xmpDM="{XMP_DM_NS}" xmpDM:pick="0">
+   <dc:subject><rdf:Bag><rdf:li>2025</rdf:li></rdf:Bag></dc:subject>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>""".encode()
+    frame, raw, sidecar = _frame_with_sidecar(library, keyword_xmp)
+    raw_before = raw.read_bytes()
+    store = XMPStore(LibraryBoundary(library))
+
+    before = store.read(frame)
+    added = store.mutate(frame, "keyword_add", "contexto|2025")
+    reloaded = XMPStore(LibraryBoundary(library)).read(frame)
+    data = sidecar.read_bytes()
+    index = CurationIndex(cache / "curation.sqlite3")
+    index.rebuild([replace(frame, editorial=reloaded)])
+
+    assert before.keywords == ("2025",)
+    assert added.keywords == ("2025", "contexto|2025")
+    assert reloaded.keywords == added.keywords
+    assert _array_values(data, SUBJECT) == ["2025"]
+    assert _array_values(data, HIERARCHICAL_SUBJECT) == ["contexto|2025"]
+    assert index.query_count(FrameQuery(keyword="2025")) == 1
+    assert index.query_count(FrameQuery(keyword="CONTEXTO|2025")) == 1
+    assert index.query_frames(FrameQuery(keyword="2025"), 1, 24)[0].editorial.keywords == (
+        "2025",
+        "contexto|2025",
+    )
+    assert raw.read_bytes() == raw_before
+
+
+def test_lightroom_hierarchy_pattern_observes_leaf_and_full_path(
+    library_paths: tuple[Path, Path],
+):
+    library, _ = library_paths
+    keyword_xmp = f"""<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="{RDF_NS}">
+  <rdf:Description rdf:about="" xmlns:dc="{DC_NS}" xmlns:lr="{LR_NS}"
+   xmlns:xmp="{XMP_NS}" xmlns:xmpDM="{XMP_DM_NS}" xmpDM:pick="0">
+   <dc:subject><rdf:Bag><rdf:li>2025</rdf:li></rdf:Bag></dc:subject>
+   <lr:hierarchicalSubject><rdf:Bag><rdf:li>contexto|2025</rdf:li></rdf:Bag></lr:hierarchicalSubject>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>""".encode()
+    frame, _, sidecar = _frame_with_sidecar(library, keyword_xmp)
+    before = sidecar.read_bytes()
+
+    state = XMPStore(LibraryBoundary(library)).read(frame)
+
+    assert state.keywords == ("2025", "contexto|2025")
+    assert sidecar.read_bytes() == before
+
+
+def test_multiple_hierarchies_with_same_leaf_remain_observable_in_order(
+    library_paths: tuple[Path, Path],
+):
+    library, cache = library_paths
+    keyword_xmp = f"""<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="{RDF_NS}">
+  <rdf:Description rdf:about="" xmlns:dc="{DC_NS}" xmlns:lr="{LR_NS}"
+   xmlns:xmp="{XMP_NS}" xmlns:xmpDM="{XMP_DM_NS}" xmpDM:pick="0">
+   <dc:subject><rdf:Bag><rdf:li>praia</rdf:li></rdf:Bag></dc:subject>
+   <lr:hierarchicalSubject><rdf:Bag>
+    <rdf:li>lugares|praia</rdf:li><rdf:li>projetos|praia</rdf:li>
+   </rdf:Bag></lr:hierarchicalSubject>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>""".encode()
+    frame, _, _ = _frame_with_sidecar(library, keyword_xmp)
+    state = XMPStore(LibraryBoundary(library)).read(frame)
+    index = CurationIndex(cache / "curation.sqlite3")
+    index.rebuild([replace(frame, editorial=state)])
+
+    assert state.keywords == ("praia", "lugares|praia", "projetos|praia")
+    assert index.query_count(FrameQuery(keyword="PRAIA")) == 1
+    assert index.query_count(FrameQuery(keyword="lugares|PRAIA")) == 1
+    assert index.query_count(FrameQuery(keyword="projetos|praia")) == 1
+    assert index.keyword_options() == ["lugares|praia", "praia", "projetos|praia"]
+
+
+def test_keyword_add_remove_reload_preserves_shared_leaf_namespace_facts(
+    library_paths: tuple[Path, Path],
+):
+    library, _ = library_paths
+    keyword_xmp = f"""<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="{RDF_NS}">
+  <rdf:Description rdf:about="" xmlns:dc="{DC_NS}" xmlns:lr="{LR_NS}"
+   xmlns:xmp="{XMP_NS}" xmlns:xmpDM="{XMP_DM_NS}" xmpDM:pick="0">
+   <dc:subject><rdf:Bag><rdf:li>2025</rdf:li></rdf:Bag></dc:subject>
+   <lr:hierarchicalSubject><rdf:Bag><rdf:li>contexto|2025</rdf:li></rdf:Bag></lr:hierarchicalSubject>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>""".encode()
+    frame, _, sidecar = _frame_with_sidecar(library, keyword_xmp)
+    store = XMPStore(LibraryBoundary(library))
+
+    without_flat = store.mutate(frame, "keyword_remove", "2025")
+    assert without_flat.keywords == ("contexto|2025",)
+    assert _array_values(sidecar.read_bytes(), SUBJECT) == []
+    assert _array_values(sidecar.read_bytes(), HIERARCHICAL_SUBJECT) == ["contexto|2025"]
+
+    reloaded_store = XMPStore(LibraryBoundary(library))
+    restored_flat = reloaded_store.mutate(frame, "keyword_add", "2025")
+    assert restored_flat.keywords == ("2025", "contexto|2025")
+    assert _array_values(sidecar.read_bytes(), SUBJECT) == ["2025"]
+    assert _array_values(sidecar.read_bytes(), HIERARCHICAL_SUBJECT) == [
+        "contexto|2025",
+        "2025",
+    ]
+
+    without_hierarchy = XMPStore(LibraryBoundary(library)).mutate(
+        frame,
+        "keyword_remove",
+        "contexto|2025",
+    )
+    assert without_hierarchy.keywords == ("2025",)
+    assert _array_values(sidecar.read_bytes(), SUBJECT) == ["2025"]
+    assert _array_values(sidecar.read_bytes(), HIERARCHICAL_SUBJECT) == ["2025"]
+
+
+def test_hierarchical_keyword_add_preserves_existing_flat_keyword_order(
+    library_paths: tuple[Path, Path],
+):
+    library, _ = library_paths
+    keyword_xmp = f"""<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="{RDF_NS}">
+  <rdf:Description rdf:about="" xmlns:dc="{DC_NS}" xmlns:lr="{LR_NS}"
+   xmlns:xmp="{XMP_NS}" xmlns:xmpDM="{XMP_DM_NS}" xmpDM:pick="0">
+   <dc:subject><rdf:Bag>
+    <rdf:li>2025</rdf:li><rdf:li>ilha-grande</rdf:li><rdf:li>trip</rdf:li>
+   </rdf:Bag></dc:subject>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>""".encode()
+    frame, _, sidecar = _frame_with_sidecar(library, keyword_xmp)
+    store = XMPStore(LibraryBoundary(library))
+
+    state = store.mutate(frame, "keyword_add", "roundtrip|keyword-evidence")
+
+    assert state.keywords == ("2025", "ilha-grande", "trip", "roundtrip|keyword-evidence")
+    assert _array_values(sidecar.read_bytes(), SUBJECT) == [
+        "2025",
+        "ilha-grande",
+        "trip",
+    ]
+
+
+def test_keyword_remove_deletes_exact_path_without_flattening_other_hierarchies(
+    library_paths: tuple[Path, Path],
+):
+    library, _ = library_paths
+    keyword_xmp = f"""<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="{RDF_NS}">
+  <rdf:Description rdf:about="" xmlns:dc="{DC_NS}" xmlns:lr="{LR_NS}"
+   xmlns:xmp="{XMP_NS}" xmlns:xmpDM="{XMP_DM_NS}" xmpDM:pick="0">
+   <dc:subject><rdf:Bag><rdf:li>praia</rdf:li></rdf:Bag></dc:subject>
+   <lr:hierarchicalSubject><rdf:Bag>
+    <rdf:li>projetos|praia</rdf:li><rdf:li>lugares|praia</rdf:li>
+   </rdf:Bag></lr:hierarchicalSubject>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>""".encode()
+    frame, _, sidecar = _frame_with_sidecar(library, keyword_xmp)
+    store = XMPStore(LibraryBoundary(library))
+
+    state = store.mutate(frame, "keyword_remove", "projetos|praia")
+    data = sidecar.read_bytes()
+
+    assert state.keywords == ("praia", "lugares|praia")
+    assert _array_values(data, SUBJECT) == ["praia"]
+    assert _array_values(data, HIERARCHICAL_SUBJECT) == ["lugares|praia"]
+
+
+def test_keyword_unicode_duplicate_rule_and_noop_preserve_bytes(
+    library_paths: tuple[Path, Path],
+):
+    library, _ = library_paths
+    frame, _, sidecar = _frame_with_sidecar(library, sidecar=None)
+    store = XMPStore(LibraryBoundary(library))
+
+    first = store.mutate(frame, "keyword_add", "São Paulo")
+    before = sidecar.read_bytes()
+    mtime_before = sidecar.stat().st_mtime_ns
+    second = store.mutate(frame, "keyword_add", "são paulo")
+
+    assert first.keywords == ("São Paulo",)
+    assert second.keywords == first.keywords
+    assert _array_values(sidecar.read_bytes(), SUBJECT) == ["São Paulo"]
+    assert sidecar.read_bytes() == before
+    assert sidecar.stat().st_mtime_ns == mtime_before
+
+
+@pytest.mark.parametrize("keyword", ["", "   ", "old\ncar", "x" * 161, "old;cars", "old,cars"])
+def test_keyword_input_limits_fail_before_publication(
+    library_paths: tuple[Path, Path], keyword: str
+):
+    library, _ = library_paths
+    frame, _, sidecar = _frame_with_sidecar(library)
+    before = sidecar.read_bytes()
+    store = XMPStore(LibraryBoundary(library))
+
+    with pytest.raises(ValueError):
+        store.mutate(frame, "keyword_add", keyword)
+
+    assert sidecar.read_bytes() == before
+    assert not list(sidecar.parent.glob(".*.tmp"))
+
+
+@pytest.mark.parametrize(
+    ("array_name", "qname", "value"),
+    [
+        pytest.param("dc:subject", SUBJECT, "old,cars", id="flat-comma"),
+        pytest.param(
+            "lr:hierarchicalSubject",
+            HIERARCHICAL_SUBJECT,
+            "contexto||2025",
+            id="hierarchy-empty-level",
+        ),
+    ],
+)
+def test_invalid_existing_keyword_values_fail_as_unsupported_xmp_without_mutation(
+    library_paths: tuple[Path, Path], array_name: str, qname: str, value: str
+):
+    library, _ = library_paths
+    prefix = "dc" if qname == SUBJECT else "lr"
+    namespace = DC_NS if qname == SUBJECT else LR_NS
+    payload = f"""<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="{RDF_NS}">
+<rdf:Description rdf:about="" xmlns:{prefix}="{namespace}" xmlns:xmpDM="{XMP_DM_NS}" xmpDM:pick="0">
+<{prefix}:{qname.rsplit("}", 1)[1]}><rdf:Bag><rdf:li>{value}</rdf:li></rdf:Bag></{prefix}:{qname.rsplit("}", 1)[1]}>
+</rdf:Description></rdf:RDF></x:xmpmeta>""".encode()
+    frame, _, sidecar = _frame_with_sidecar(library, payload)
+    before = sidecar.read_bytes()
+    store = XMPStore(LibraryBoundary(library))
+
+    with pytest.raises(UnsupportedXMPError, match=array_name) as read_error:
+        store.read(frame)
+    with pytest.raises(UnsupportedXMPError, match=array_name):
+        store.mutate(frame, "keyword_add", "beach")
+
+    assert isinstance(read_error.value.__cause__, ValueError)
+    assert sidecar.read_bytes() == before
+    assert not list(sidecar.parent.glob(".*.tmp"))
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        f"""<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="{RDF_NS}">
+<rdf:Description rdf:about="" xmlns:dc="{DC_NS}" xmlns:xmpDM="{XMP_DM_NS}" xmpDM:pick="0">
+<dc:subject><rdf:Seq><rdf:li>old-cars</rdf:li></rdf:Seq></dc:subject>
+</rdf:Description></rdf:RDF></x:xmpmeta>""".encode(),
+        f"""<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="{RDF_NS}">
+<rdf:Description rdf:about="" xmlns:dc="{DC_NS}" xmlns:xmpDM="{XMP_DM_NS}" xmpDM:pick="0">
+<dc:subject><rdf:Bag><rdf:li>old-cars</rdf:li><rdf:li>OLD-CARS</rdf:li></rdf:Bag></dc:subject>
+</rdf:Description></rdf:RDF></x:xmpmeta>""".encode(),
+    ],
+)
+def test_ambiguous_keyword_xmp_fails_closed(library_paths: tuple[Path, Path], payload: bytes):
+    library, _ = library_paths
+    frame, _, sidecar = _frame_with_sidecar(library, payload)
+    before = sidecar.read_bytes()
+
+    with pytest.raises(UnsupportedXMPError):
+        XMPStore(LibraryBoundary(library)).mutate(frame, "keyword_add", "beach")
+
+    assert sidecar.read_bytes() == before
+
+
+def test_keyword_count_limit_fails_closed(library_paths: tuple[Path, Path]):
+    library, _ = library_paths
+    items = "".join(f"<rdf:li>k{index}</rdf:li>" for index in range(257))
+    payload = f"""<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="{RDF_NS}">
+<rdf:Description rdf:about="" xmlns:dc="{DC_NS}" xmlns:xmpDM="{XMP_DM_NS}" xmpDM:pick="0">
+<dc:subject><rdf:Bag>{items}</rdf:Bag></dc:subject>
+</rdf:Description></rdf:RDF></x:xmpmeta>""".encode()
+    frame, _, sidecar = _frame_with_sidecar(library, payload)
+    before = sidecar.read_bytes()
+
+    with pytest.raises(UnsupportedXMPError, match="count limit"):
+        XMPStore(LibraryBoundary(library)).mutate(frame, "keyword_add", "extra")
+
+    assert sidecar.read_bytes() == before
+
+
+def test_keyword_atomic_failure_rolls_back_without_replacing_sidecar(
+    library_paths: tuple[Path, Path],
+):
+    library, _ = library_paths
+    frame, _, sidecar = _frame_with_sidecar(library)
+    before = sidecar.read_bytes()
+    store = XMPStore(LibraryBoundary(library))
+
+    with (
+        patch("phototool_curation.xmp._rename_exchange", side_effect=OSError("injected")),
+        pytest.raises(OSError, match="injected"),
+    ):
+        store.mutate(frame, "keyword_add", "old-cars")
+
+    assert sidecar.read_bytes() == before
+    assert not list(sidecar.parent.glob(".*.tmp"))
 
 
 def test_mutation_returns_state_read_back_from_installed_sidecar(
@@ -774,6 +1431,48 @@ def test_fallback_held_descriptor_write_is_retained_in_previous(
     assert len(previous_files) == 1
     assert previous_files[0].read_bytes() == late_external
     assert not list(sidecar.parent.glob(".*.tmp"))
+
+
+def test_batch_mutation_compares_readback_with_serialized_published_bytes(
+    library_paths: tuple[Path, Path],
+):
+    library, _ = library_paths
+    frame, _, sidecar = _frame_with_sidecar(library)
+    store = XMPStore(LibraryBoundary(library))
+    before = sidecar.read_bytes()
+
+    mutation = store.mutate_batch(frame, editorial_updates=(("rating", 4),))
+
+    assert mutation.editorial_changed is True
+    assert mutation.develop_changed is False
+    assert mutation.changed is True
+    assert mutation.editorial == store.read(frame)
+    assert mutation.editorial is not None
+    assert mutation.editorial.rating == 4
+    assert sidecar.read_bytes() != before
+
+
+def test_batch_mutation_detects_real_byte_change_before_readback(
+    library_paths: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+):
+    library, _ = library_paths
+    frame, _, sidecar = _frame_with_sidecar(library)
+    store = XMPStore(LibraryBoundary(library))
+    real_atomic = store._atomic_replace
+
+    def publish_then_change_unknown_metadata(*args, **kwargs):
+        real_atomic(*args, **kwargs)
+        installed = sidecar.read_bytes()
+        sidecar.write_bytes(
+            installed.replace(b'custom:keep="unchanged"', b'custom:keep="external"')
+        )
+
+    monkeypatch.setattr(store, "_atomic_replace", publish_then_change_unknown_metadata)
+
+    with pytest.raises(XMPConflictError, match="changed before readback"):
+        store.mutate_batch(frame, editorial_updates=(("rating", 4),))
+
+    assert b'custom:keep="external"' in sidecar.read_bytes()
 
 
 def test_fallback_mutation_returns_state_read_back_from_installed_sidecar(

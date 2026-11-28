@@ -8,9 +8,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 from PIL import Image
 from PIL.TiffImagePlugin import IFDRational
 
+from phototool_curation import metadata as metadata_module
 from phototool_curation.library import CurationIndex, LibraryBoundary, scan_library
 
 
@@ -43,6 +45,46 @@ def _metadata_jpeg(
     stream = BytesIO()
     Image.new("RGB", (120, 80), "#76503d").save(stream, format="JPEG", exif=exif)
     return stream.getvalue()
+
+
+def _write_fake_exiftool(
+    tmp_path: Path,
+    *,
+    stdout: bytes = b"[{}]",
+    stderr: bytes = b"",
+    sleep_seconds: float = 0,
+    marker: Path | None = None,
+) -> Path:
+    script = tmp_path / "fake-exiftool"
+    marker_line = ""
+    if marker is not None:
+        marker_line = f"Path({str(marker)!r}).write_text('finished', encoding='utf-8')\n"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "import time\n"
+        "from pathlib import Path\n"
+        f"time.sleep({sleep_seconds!r})\n"
+        f"sys.stdout.buffer.write({stdout!r})\n"
+        "sys.stdout.flush()\n"
+        f"sys.stderr.buffer.write({stderr!r})\n"
+        "sys.stderr.flush()\n"
+        f"{marker_line}",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return script
+
+
+def _run_fake_exiftool(tmp_path: Path, script: Path):
+    raw = tmp_path / "RAW.RAF"
+    raw.write_bytes(b"raw-fixture")
+    descriptor = os.open(raw, os.O_RDONLY)
+    try:
+        with patch.object(metadata_module, "_exiftool_binary", return_value=str(script)):
+            return metadata_module._run_raw_exiftool(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def test_jpeg_metadata_extracts_capture_gps_camera_lens_and_exposure(
@@ -213,19 +255,32 @@ def test_unexpected_preview_parser_error_keeps_frame_with_bounded_metadata_error
     assert frame.metadata.error == "unexpected-metadata-error"
 
 
-def test_raw_jpeg_pair_uses_jpeg_metadata_once_without_duplicate_frame(
+def test_raw_jpeg_pair_uses_raw_metadata_without_jpeg_fill(
     library_paths: tuple[Path, Path],
 ):
     library, _ = library_paths
     (library / "PAIR.RAF").write_bytes(b"raw-fixture")
     (library / "PAIR.JPG").write_bytes(_metadata_jpeg())
 
-    frames = scan_library(LibraryBoundary(library))
+    raw_entry = {
+        "IFD0:Make": "FUJIFILM",
+        "IFD0:Model": "X-Pro2",
+        "ExifIFD:DateTimeOriginal": "2026:03:22 14:41:56",
+        "ExifIFD:FocalLength": 50,
+        "ExifIFD:ExposureTime": 0.0003703703704,
+        "ExifIFD:ISO": 800,
+        "Composite:ImageSize": "6000 4000",
+    }
+    with patch("phototool_curation.metadata._run_raw_exiftool", return_value=(raw_entry, None)):
+        frames = scan_library(LibraryBoundary(library))
 
     assert len(frames) == 1
     assert frames[0].raw_rel == "PAIR.RAF"
     assert frames[0].jpeg_rel == "PAIR.JPG"
-    assert frames[0].metadata.camera == "FUJIFILM X-T5"
+    assert frames[0].metadata.camera == "FUJIFILM X-Pro2"
+    assert frames[0].metadata.lens is None
+    assert frames[0].metadata.iso == 800
+    assert (frames[0].metadata.width, frames[0].metadata.height) == (6000, 4000)
 
 
 def test_metadata_roundtrips_through_rebuildable_sqlite_cache(
@@ -303,20 +358,32 @@ class _RawWithMetadata:
         return None
 
 
-def test_raw_only_metadata_uses_libraw_observations_without_timezone(
+def test_raw_only_metadata_uses_exiftool_observations_without_timezone(
     library_paths: tuple[Path, Path],
 ):
     library, _ = library_paths
     (library / "RAW-ONLY.DNG").write_bytes(b"raw-fixture")
+    raw_entry = {
+        "Composite:SubSecDateTimeOriginal": "2026:07:15 12:30:45.12",
+        "IFD0:Make": "FUJIFILM",
+        "IFD0:Model": "X-T5",
+        "ExifIFD:LensModel": "Observed 50mm",
+        "ExifIFD:FocalLength": 50,
+        "ExifIFD:FNumber": 2.8,
+        "ExifIFD:ExposureTime": 1 / 125,
+        "ExifIFD:ISO": 800,
+        "Composite:ImageSize": "6000 4000",
+    }
 
-    with patch(
-        "phototool_curation.library.rawpy.imread",
-        side_effect=[_RawWithMetadata(), _RawWithMetadata()],
+    with (
+        patch("phototool_curation.library.rawpy.imread", return_value=_RawWithMetadata()),
+        patch("phototool_curation.metadata._run_raw_exiftool", return_value=(raw_entry, None)),
     ):
         frame = scan_library(LibraryBoundary(library))[0]
 
     metadata = frame.metadata
-    assert metadata.captured_at == "2026-07-15T12:30:45"
+    assert metadata.captured_at == "2026-07-15T12:30:45.12"
+    assert metadata.camera == "FUJIFILM X-T5"
     assert metadata.lens == "Observed 50mm"
     assert metadata.focal_length == 50
     assert metadata.aperture == 2.8
@@ -325,65 +392,118 @@ def test_raw_only_metadata_uses_libraw_observations_without_timezone(
     assert (metadata.width, metadata.height) == (6000, 4000)
 
 
-def test_merge_metadata_prioritizes_raw_over_xmp_and_jpeg():
-    from phototool_curation.domain import PhotoMetadata
-    from phototool_curation.metadata import merge_metadata
+@pytest.mark.parametrize(
+    ("capture_value", "expected_error"),
+    [
+        pytest.param("2026:02:31 12:00:00", "invalid-capture-time", id="invalid-date"),
+        pytest.param("2026:07:15 12:30:60", "invalid-capture-time", id="leap-second"),
+        pytest.param(
+            "2026:07:15 12:30:45." + "1" * 80,
+            "invalid-capture-subseconds",
+            id="excessive-subseconds",
+        ),
+    ],
+)
+def test_raw_invalid_capture_timestamps_are_bounded_per_frame(
+    library_paths: tuple[Path, Path], capture_value: str, expected_error: str
+):
+    library, cache = library_paths
+    (library / "BROKEN-TIMESTAMP.RAF").write_bytes(b"raw-fixture")
+    raw_entry = {
+        "ExifIFD:DateTimeOriginal": capture_value,
+        "IFD0:Make": "FUJIFILM",
+        "IFD0:Model": "X-T5",
+        "Composite:ImageSize": "6000 4000",
+    }
 
-    raw = PhotoMetadata(camera_make="RAW_MAKE", width=1000)
-    xmp = PhotoMetadata(camera_model="XMP_MODEL", width=2000, iso=100)
-    jpeg = PhotoMetadata(camera_make="JPEG_MAKE", iso=200, aperture=2.8)
+    with (
+        patch("phototool_curation.library.rawpy.imread", return_value=_RawWithMetadata()),
+        patch("phototool_curation.metadata._run_raw_exiftool", return_value=(raw_entry, None)),
+    ):
+        frame = scan_library(LibraryBoundary(library))[0]
 
-    merged = merge_metadata(raw, xmp, jpeg)
-    assert merged.camera_make == "RAW_MAKE"
-    assert merged.camera_model == "XMP_MODEL"
-    assert merged.iso == 100
-    assert merged.aperture == 2.8
-    assert merged.width == 1000
-    assert merged.status == "available"
+    assert frame.metadata.captured_at is None
+    assert frame.metadata.status == "partial"
+    assert expected_error in (frame.metadata.error or "")
+    assert frame.metadata.camera == "FUJIFILM X-T5"
+
+    index = CurationIndex(cache / "curation.sqlite3")
+    index.rebuild([frame])
+
+    cached = index.get(frame.id)
+    assert cached is not None
+    assert cached.metadata.captured_at is None
+    assert cached.metadata.error == frame.metadata.error
 
 
-def test_xmp_metadata_extraction(library_paths: tuple[Path, Path]):
+def test_raw_exiftool_accepts_bounded_json_output(tmp_path: Path):
+    script = _write_fake_exiftool(tmp_path, stdout=b'[{"IFD0:Make":"FUJIFILM"}]')
+
+    entry, failure = _run_fake_exiftool(tmp_path, script)
+
+    assert failure is None
+    assert entry == {"IFD0:Make": "FUJIFILM"}
+
+
+def test_raw_exiftool_limits_stdout_before_json_parse(tmp_path: Path):
+    script = _write_fake_exiftool(tmp_path, stdout=b"[" + b" " * 80 + b"]")
+
+    with (
+        patch.object(metadata_module, "MAX_EXIFTOOL_STDOUT_BYTES", 64),
+        patch.object(
+            metadata_module.json,
+            "loads",
+            side_effect=AssertionError("oversized stdout must not be parsed"),
+        ) as json_loads,
+    ):
+        entry, failure = _run_fake_exiftool(tmp_path, script)
+
+    assert entry is None
+    assert failure == "raw-extractor-output-too-large"
+    json_loads.assert_not_called()
+
+
+def test_raw_exiftool_limits_stderr_even_with_valid_stdout(tmp_path: Path):
+    script = _write_fake_exiftool(tmp_path, stdout=b"[{}]", stderr=b"x" * 80)
+
+    with patch.object(metadata_module, "MAX_EXIFTOOL_STDERR_BYTES", 64):
+        entry, failure = _run_fake_exiftool(tmp_path, script)
+
+    assert entry is None
+    assert failure == "raw-extractor-output-too-large"
+
+
+def test_raw_exiftool_timeout_kills_process(tmp_path: Path):
+    marker = tmp_path / "finished.txt"
+    script = _write_fake_exiftool(tmp_path, sleep_seconds=1, marker=marker)
+
+    with patch.object(metadata_module, "_EXIFTOOL_TIMEOUT_SECONDS", 0.05):
+        entry, failure = _run_fake_exiftool(tmp_path, script)
+
+    assert entry is None
+    assert failure == "raw-extractor-timeout"
+    assert not marker.exists()
+
+
+def test_xmp_is_not_a_technical_metadata_source(library_paths: tuple[Path, Path]):
     from phototool_curation.metadata import extract_photo_metadata
 
     library, _ = library_paths
-
-    xmp_bytes = b"""<?xml version="1.0" encoding="UTF-8"?>
-<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="XMP Core 6.0.0">
+    xmp_file = library / "test.xmp"
+    xmp_file.write_bytes(
+        b"""<x:xmpmeta xmlns:x="adobe:ns:meta/">
  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-  <rdf:Description rdf:about=""
-    xmlns:exif="http://ns.adobe.com/exif/1.0/"
-    xmlns:xmp="http://ns.adobe.com/xap/1.0/"
-    xmlns:tiff="http://ns.adobe.com/tiff/1.0/"
-    xmlns:aux="http://ns.adobe.com/exif/1.0/aux/"
-   exif:DateTimeOriginal="2017-06-14T17:43:15.850"
-   exif:FocalLength="35/1"
-   exif:FNumber="14/5"
-   exif:ExposureTime="1/250"
-   tiff:Make="Canon"
-   tiff:Model="Canon EOS REBEL T2i"
-   aux:Lens="35mm">
-   <exif:ISOSpeedRatings>
-    <rdf:Seq>
-     <rdf:li>800</rdf:li>
-    </rdf:Seq>
-   </exif:ISOSpeedRatings>
-  </rdf:Description>
+  <rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/"
+   exif:DateTimeOriginal="2017-06-14T17:43:15.850"/>
  </rdf:RDF>
 </x:xmpmeta>"""
-    xmp_file = library / "test.xmp"
-    xmp_file.write_bytes(xmp_bytes)
+    )
 
-    import os
+    descriptor = os.open(str(xmp_file), os.O_RDONLY)
+    try:
+        metadata = extract_photo_metadata(descriptor, "test.xmp", xmp_file.stat().st_size)
+    finally:
+        os.close(descriptor)
 
-    fd = os.open(str(xmp_file), os.O_RDONLY)
-    metadata = extract_photo_metadata(fd, "test.xmp", len(xmp_bytes))
-    os.close(fd)
-
-    assert metadata.captured_at == "2017-06-14T17-43-15"
-    assert metadata.focal_length == 35.0
-    assert metadata.aperture == 2.8
-    assert metadata.exposure_seconds == 1 / 250
-    assert metadata.camera_make == "Canon"
-    assert metadata.camera_model == "Canon EOS REBEL T2i"
-    assert metadata.lens == "35mm"
-    assert metadata.iso == 800
+    assert metadata.status == "error"
+    assert metadata.error == "unsupported-metadata-source"

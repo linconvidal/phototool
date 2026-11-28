@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -12,18 +13,28 @@ from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import urlencode
 
 import pytest
 import rawpy
+from lxml import etree
 from lxml import html as lxml_html
 from PIL import Image
 from PIL.TiffImagePlugin import IFDRational
 from starlette.testclient import TestClient
 
-from phototool_curation.library import CurationIndex, LibraryBoundary, ScanObservation, scan_library
+from phototool_curation.domain import Flag
+from phototool_curation.library import (
+    CurationIndex,
+    FrameQuery,
+    LibraryBoundary,
+    ScanObservation,
+    scan_library,
+)
 from phototool_curation.reconciliation import IndexReconciler
+from phototool_curation.web import MAX_BATCH_BODY_BYTES, MAX_GALLERY_PAGE, _asset_digest
 from phototool_curation.web import create_curation_app as create_cold_start_app
-from phototool_curation.xmp import XMPStore
+from phototool_curation.xmp import HIERARCHICAL_SUBJECT, SUBJECT, XMPStore
 
 CSRF = "route-test-csrf-token"
 
@@ -95,11 +106,11 @@ def _jpeg(size: tuple[int, int], color: str) -> bytes:
     return stream.getvalue()
 
 
-def _metadata_jpeg() -> bytes:
+def _metadata_jpeg(captured_at: str = "2026:07:14 09:08:07") -> bytes:
     exif = Image.Exif()
     exif[271] = "FUJIFILM"
     exif[272] = "X-T5"
-    exif[36867] = "2026:07:14 09:08:07"
+    exif[36867] = captured_at
     exif[42036] = "XF33mmF1.4 R LM WR"
     exif[37386] = IFDRational(33, 1)
     exif[33437] = IFDRational(14, 10)
@@ -114,6 +125,48 @@ def _metadata_jpeg() -> bytes:
     stream = BytesIO()
     Image.new("RGB", (120, 80), "#76503d").save(stream, format="JPEG", exif=exif)
     return stream.getvalue()
+
+
+def _xmp_array_values(path: Path, qname: str) -> list[str]:
+    document = etree.fromstring(path.read_bytes())
+    return [
+        item.text or ""
+        for item in document.findall(
+            f".//{qname}/{{http://www.w3.org/1999/02/22-rdf-syntax-ns#}}Bag/"
+            "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}li"
+        )
+    ]
+
+
+def _invalid_keyword_xmp(value: str = "old,cars") -> bytes:
+    return f"""<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/"
+   xmlns:dc="http://purl.org/dc/elements/1.1/" xmpDM:pick="0">
+   <dc:subject><rdf:Bag><rdf:li>{value}</rdf:li></rdf:Bag></dc:subject>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>""".encode()
+
+
+def _partial_flag_xmp(pick: str | None, good: str | None) -> bytes:
+    flag_attributes = []
+    if pick is not None:
+        flag_attributes.append(f'xmpDM:pick="{pick}"')
+    if good is not None:
+        flag_attributes.append(f'xmpDM:good="{good}"')
+    return f"""<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+   xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/"
+   xmlns:dc="http://purl.org/dc/elements/1.1/"
+   xmlns:custom="https://example.test/custom/" custom:keep="unchanged"
+   xmp:Rating="4" xmp:Label="Green" {" ".join(flag_attributes)}>
+   <!--preserve-web-partial-flag-comment-->
+   <dc:subject><rdf:Bag><rdf:li>existing-keyword</rdf:li></rdf:Bag></dc:subject>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>""".encode()
 
 
 class _EmbeddedJpegRaw:
@@ -153,6 +206,28 @@ def _client_with_frame(
     )
     frame = app.state.curation_index.list_frames("2025.08", 1, 24)[0]
     return TestClient(app), frame, sidecar_path
+
+
+def _batch_hdr_form_data(photo_id: str, rating_value: int) -> dict[str, str]:
+    return {
+        "csrf": CSRF,
+        "photo_ids": json.dumps([photo_id]),
+        "flag_mode": "keep",
+        "rating_mode": "set",
+        "rating_value": str(rating_value),
+        "label_mode": "keep",
+        "keywords_mode": "keep",
+        "fuji_mode": "keep",
+        "hdr_mode": "set",
+        "hdr_max_value": "4.00",
+        "sdr_brightness": "0",
+        "sdr_contrast": "0",
+        "sdr_clarity": "0",
+        "sdr_highlights": "0",
+        "sdr_shadows": "0",
+        "sdr_whites": "0",
+        "sdr_blend": "0",
+    }
 
 
 def _post(client: TestClient, frame, suffix: str, **headers: str):
@@ -210,17 +285,29 @@ def test_gallery_and_review_are_server_rendered_with_local_htmx_and_shortcuts(
     assert 'href="/settings"' in gallery.text
     assert 'aria-label="Abrir configurações"' in gallery.text
     assert 'src="/asset/htmx"' in gallery.text
-    assert 'src="/asset/app"' in gallery.text
+    assert 'src="/asset/app?v=' in gallery.text
+    assert 'href="/asset/style?v=' in gallery.text
     assert "cdn.jsdelivr" not in gallery.text
     assert "U 0" not in gallery.text
     assert 'class="card-meta"' not in gallery.text
     assert 'data-quick-toggle="true"' in gallery.text
+    assert 'data-masonry-gallery="true"' in gallery.text
+    assert 'data-masonry-item="true"' in gallery.text
+    assert f'data-photo-id="{frame.id}"' in gallery.text
+    assert 'data-transition-photo="true"' in gallery.text
+    assert "view-transition-name" not in gallery.text
     assert f'hx-target="#photo-card-{frame.id}"' in gallery.text
+    assert 'hx-swap="outerHTML transition:true"' not in gallery.text
     assert "Salvando no XMP" in gallery.text
     assert 'width="64" height="48"' in gallery.text
     assert review.status_code == 200
     assert "hx-post" in review.text
     assert 'hx-target="#review-controls"' in review.text
+    assert 'hx-swap="outerHTML transition:true"' in review.text
+    assert 'data-review-stage="true"' in review.text
+    assert 'data-review-image="true"' in review.text
+    assert f'data-photo-id="{frame.id}"' in review.text
+    assert 'data-photo-nav="gallery"' in review.text
     assert "keyup[key==" in review.text
     assert "Pick" in review.text and "Sem flag" in review.text and "Reject" in review.text
     assert "Vermelho" in review.text and "Amarelo" in review.text and "Verde" in review.text
@@ -233,6 +320,11 @@ def test_gallery_and_review_are_server_rendered_with_local_htmx_and_shortcuts(
     assert "object-fit: cover" not in css.text
     assert "env(safe-area-inset-left)" in css.text
     assert "prefers-reduced-motion: reduce" in css.text
+    assert "@view-transition" in css.text
+    assert "navigation: auto" in css.text
+    assert "::view-transition-group(active-photo)" in css.text
+    assert "html:active-view-transition-type(photo-next)" in css.text
+    assert "html.is-review-controls-transition #review-controls" in css.text
     assert behavior.status_code == 200
     assert '"pointerdown"' in behavior.text
     assert '"a.review-title"' in behavior.text
@@ -245,12 +337,41 @@ def test_gallery_and_review_are_server_rendered_with_local_htmx_and_shortcuts(
     assert "event.isComposing" in behavior.text
     assert "window.location.assign(url)" in behavior.text
     assert ".photo-card.is-rejected img" in css.text
-    assert "brightness(0.55)" in css.text
-    assert "saturate(0.38)" in css.text
+    assert "brightness(0.38)" in css.text
+    assert "saturate(0.18)" in css.text
+    assert ".photo-card.is-rejected::after" in css.text
+    assert "border: 2px solid rgba(189, 76, 66" not in css.text
+    assert ".photo-card > a.is-pressed" in css.text
+    assert ".gallery.is-masonry-layout" in css.text
+    assert "--masonry-column-width" in css.text
+    assert "dataset.masonryLayout" in behavior.text
+    assert "ResizeObserver" in behavior.text
+    assert '"load"' in behavior.text and '"error"' in behavior.text
+    assert '"pageshow"' in behavior.text
+    assert '"pageswap"' in behavior.text
+    assert '"pagereveal"' in behavior.text
+    assert "applyPhotoTransitionName" in behavior.text
+    assert "cleanupViewTransitionState" in behavior.text
+    assert "phototool:view-transition" in behavior.text
+    assert "htmx:beforeTransition" in behavior.text
+    assert "htmx:afterSettle" in behavior.text
+    assert "dataset.reviewLayout" in behavior.text
+    assert "measureReviewImageSize" in behavior.text
+    assert "transform: none" in css.text
+    assert "pointer-events: none" in css.text
     assert "@media (hover: hover) and (pointer: fine)" in css.text
     assert "@media (hover: none)" in css.text
-    assert ".photo-card:focus-within .quick-editor" in css.text
+    assert ".photo-card:has(:focus-visible) .quick-editor" in css.text
     assert ".photo-card.htmx-request .quick-message-pending" in css.text
+    assert "filter-choice" in gallery.text
+    assert "filter-popover" in gallery.text
+    assert 'list="camera-filter-options"' in gallery.text
+    assert "date-drilldown" in gallery.text
+    assert "Intervalo específico" in gallery.text
+    photo_card_rule = css.text.split(".photo-card {", 1)[1].split("}", 1)[0]
+    review_image_rule = css.text.split(".review-image {", 1)[1].split("}", 1)[0]
+    assert "border-radius" not in photo_card_rule
+    assert "border-radius" not in review_image_rule
 
 
 def test_gallery_lazy_page_returns_only_server_fragment(
@@ -261,7 +382,7 @@ def test_gallery_lazy_page_returns_only_server_fragment(
     month.mkdir()
     for number in range(25):
         (month / f"IMG_{number:04}.JPG").write_bytes(jpeg_bytes)
-    app = create_curation_app(library, cache, csrf_token=CSRF)
+    app = create_curation_app(library, cache, write_enabled=True, csrf_token=CSRF)
     client = TestClient(app)
 
     first = client.get("/?folder=2025.08")
@@ -273,6 +394,1170 @@ def test_gallery_lazy_page_returns_only_server_fragment(
     assert second.status_code == 200
     assert "<!doctype html>" not in second.text.lower()
     assert second.text.count('class="photo-card ') == 1
+
+
+def test_global_gallery_filters_search_editorial_metadata_and_gps(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    rejected = library / "REJECTED.JPG"
+    observed = library / "OBSERVED.JPG"
+    plain = library / "PLAIN.JPG"
+    rejected.write_bytes(_metadata_jpeg())
+    observed.write_bytes(_metadata_jpeg())
+    plain.write_bytes(jpeg_bytes)
+    rejected.with_suffix(".xmp").write_bytes(
+        b"""<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+   xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/"
+   xmpDM:pick="-1" xmpDM:good="False" xmp:Rating="4" xmp:Label="Green"/>
+ </rdf:RDF>
+</x:xmpmeta>"""
+    )
+    client = TestClient(create_curation_app(library, cache, csrf_token=CSRF))
+
+    response = client.get(
+        "/?q=FUJIFILM&camera=FUJIFILM+X-T5&lens=XF33mmF1.4+R+LM+WR"
+        "&start=2026-07-01&end=2026-07-31&flag=reject&min_rating=4&gps=present"
+    )
+
+    assert response.status_code == 200
+    assert "REJECTED.JPG" in response.text
+    assert "OBSERVED.JPG" not in response.text
+    assert "PLAIN.JPG" not in response.text
+    assert "Filtros ativos" in response.text
+    assert "mais recentes primeiro" in response.text
+
+
+def test_keyword_filter_composes_with_flag_rating_url_detail_and_chip(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    old_cars = library / "OLD-CARS.JPG"
+    beach = library / "BEACH.JPG"
+    old_cars.write_bytes(_metadata_jpeg())
+    beach.write_bytes(_metadata_jpeg())
+    old_cars.with_suffix(".xmp").write_bytes(
+        b"""<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+   xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/"
+   xmlns:dc="http://purl.org/dc/elements/1.1/"
+   xmlns:lr="http://ns.adobe.com/lightroom/1.0/"
+   xmpDM:pick="1" xmpDM:good="True" xmp:Rating="2">
+   <dc:subject><rdf:Bag><rdf:li>old-cars</rdf:li></rdf:Bag></dc:subject>
+   <lr:hierarchicalSubject><rdf:Bag><rdf:li>old-cars</rdf:li></rdf:Bag></lr:hierarchicalSubject>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>"""
+    )
+    client = TestClient(create_curation_app(library, cache, csrf_token=CSRF))
+
+    response = client.get("/?keyword=old-cars&flag=pick&min_rating=2")
+
+    assert response.status_code == 200
+    assert "OLD-CARS.JPG" in response.text
+    assert "BEACH.JPG" not in response.text
+    assert "Keyword · old-cars" in response.text
+    assert 'name="keyword"' in response.text
+    assert 'value="old-cars"' in response.text
+    document = lxml_html.fromstring(response.text)
+    frame_link = document.xpath("//a[contains(@href, '/photo/')]")[0]
+    assert "keyword=old-cars" in frame_link.get("href")
+    keyword_chip = document.xpath(
+        "//a[contains(@class, 'active-filter-chip')][.//span[normalize-space()='Keyword · old-cars']]"
+    )[0]
+    assert keyword_chip.get("href") == "/?flag=pick&min_rating=2"
+    detail = client.get(frame_link.get("href"))
+    assert detail.status_code == 200
+    assert 'href="/?keyword=old-cars&amp;flag=pick&amp;min_rating=2"' in detail.text
+
+    zero = client.get("/?keyword=missing-keyword&flag=pick&min_rating=2")
+    assert zero.status_code == 200
+    assert "Nenhuma fotografia encontrada" in zero.text
+
+
+def test_detail_keyword_add_remove_updates_xmp_and_index_immediately(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    client, frame, sidecar = _client_with_frame(library, cache, jpeg_bytes)
+    raw = library / "2025.08/IMG_1234.RAF"
+    jpeg = library / "2025.08/IMG_1234.JPG"
+    media_before = (raw.read_bytes(), jpeg.read_bytes())
+
+    add = client.post(
+        f"/photo/{frame.id}/keyword/add?flag=pick",
+        data={"csrf": CSRF, "keyword": "old-cars"},
+        headers={"HX-Request": "true", "Origin": "http://testserver"},
+    )
+    filtered_after_add = client.get("/?keyword=old-cars")
+
+    assert add.status_code == 200
+    assert "Keyword adicionada: old-cars." in add.text
+    assert 'id="keyword-panel"' in add.text
+    assert _xmp_array_values(sidecar, SUBJECT) == ["old-cars"]
+    assert _xmp_array_values(sidecar, HIERARCHICAL_SUBJECT) == ["old-cars"]
+    assert frame.display_name in filtered_after_add.text
+    assert (app_frame := client.app.state.curation_index.get(frame.id))
+    assert app_frame.editorial.keywords == ("old-cars",)
+
+    remove = client.post(
+        f"/photo/{frame.id}/keyword/remove?flag=pick",
+        data={"csrf": CSRF, "keyword": "old-cars"},
+        headers={"HX-Request": "true", "Origin": "http://testserver"},
+    )
+    filtered_after_remove = client.get("/?keyword=old-cars")
+
+    assert remove.status_code == 200
+    assert "Keyword removida: old-cars." in remove.text
+    assert _xmp_array_values(sidecar, SUBJECT) == []
+    assert _xmp_array_values(sidecar, HIERARCHICAL_SUBJECT) == []
+    assert frame.display_name not in filtered_after_remove.text
+    assert (raw.read_bytes(), jpeg.read_bytes()) == media_before
+
+
+def test_batch_apply_route_publishes_real_xmp_reads_back_and_updates_sqlite(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    client, frame, sidecar = _client_with_frame(
+        library,
+        cache,
+        jpeg_bytes,
+        sidecar=_partial_flag_xmp("1", "False"),
+    )
+    raw = library / "2025.08/IMG_1234.RAF"
+    jpeg = library / "2025.08/IMG_1234.JPG"
+    sidecar_before = sidecar.read_bytes()
+    media_before = (raw.read_bytes(), jpeg.read_bytes())
+
+    response = client.post(
+        "/batch/apply",
+        data={
+            "csrf": CSRF,
+            "photo_ids": json.dumps([frame.id]),
+            "flag_mode": "keep",
+            "rating_mode": "set",
+            "rating_value": "5",
+            "label_mode": "keep",
+            "keywords_mode": "set",
+            "keyword_action": "add",
+            "keyword": "old-cars",
+            "fuji_mode": "keep",
+            "hdr_mode": "keep",
+        },
+        headers={"Origin": "http://testserver"},
+    )
+
+    assert response.status_code == 200
+    document = lxml_html.fromstring(response.text)
+    operation = document.xpath("//*[@data-batch-result='true']")[0]
+    photo = document.xpath(f"//*[@data-batch-result-photo='{frame.id}']")[0]
+    channels = photo.xpath(".//*[contains(@class, 'batch-channel')]")
+    assert operation.get("data-batch-outcome") == "success"
+    assert photo.get("data-batch-outcome") == "success"
+    assert [
+        (channel.get("class"), " ".join(channel.text_content().split())) for channel in channels
+    ] == [
+        (
+            "batch-channel batch-channel-success",
+            "XMPXMP: metadata editorial publicada atomicamente.",
+        )
+    ]
+
+    published = sidecar.read_bytes()
+    readback = client.app.state.xmp_store.read(frame)
+    indexed = client.app.state.curation_index.get(frame.id)
+    assert published != sidecar_before
+    assert b'custom:keep="unchanged"' in published
+    assert b"preserve-web-partial-flag-comment" in published
+    assert readback.flag is Flag.PICK
+    assert readback.good is False
+    assert readback.rating == 5
+    assert readback.label == "Green"
+    assert readback.keywords == ("existing-keyword", "old-cars")
+    assert indexed is not None
+    assert indexed.editorial == readback
+    assert _xmp_array_values(sidecar, SUBJECT) == ["existing-keyword", "old-cars"]
+    assert _xmp_array_values(sidecar, HIERARCHICAL_SUBJECT) == ["old-cars"]
+    assert (raw.read_bytes(), jpeg.read_bytes()) == media_before
+
+
+def test_batch_combined_apply_reports_editorial_noop_when_only_hdr_changes(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    client, frame, sidecar = _client_with_frame(
+        library,
+        cache,
+        jpeg_bytes,
+        sidecar=_partial_flag_xmp("1", "False"),
+    )
+    raw = library / "2025.08/IMG_1234.RAF"
+    jpeg = library / "2025.08/IMG_1234.JPG"
+    sidecar_before = sidecar.read_bytes()
+    media_before = (raw.read_bytes(), jpeg.read_bytes())
+
+    response = client.post(
+        "/batch/apply",
+        data=_batch_hdr_form_data(frame.id, rating_value=4),
+        headers={"Origin": "http://testserver"},
+    )
+
+    assert response.status_code == 200
+    document = lxml_html.fromstring(response.text)
+    photo = document.xpath(f"//*[@data-batch-result-photo='{frame.id}']")[0]
+    channels = photo.xpath(".//*[contains(@class, 'batch-channel')]")
+    assert [" ".join(channel.text_content().split()) for channel in channels] == [
+        "XMPXMP: o estado editorial já estava satisfeito; nenhuma alteração foi necessária.",
+        "Lightroom HDRLightroom HDR: valores escolhidos publicados atomicamente no XMP.",
+    ]
+    assert sidecar.read_bytes() != sidecar_before
+    assert b'custom:keep="unchanged"' in sidecar.read_bytes()
+    assert client.app.state.xmp_store.read(frame).rating == 4
+    develop = client.app.state.xmp_store.read_develop(frame)
+    assert develop.hdr_enabled is True
+    assert develop.hdr_max_value == "4.00"
+    assert develop.sdr_brightness == 0
+    assert client.app.state.curation_index.get(frame.id).editorial.rating == 4
+    assert (raw.read_bytes(), jpeg.read_bytes()) == media_before
+
+
+def test_batch_combined_apply_reports_hdr_noop_when_only_editorial_changes(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    client, frame, sidecar = _client_with_frame(
+        library,
+        cache,
+        jpeg_bytes,
+        sidecar=_partial_flag_xmp("1", "False"),
+    )
+    hdr_updates = {
+        "HDREditMode": "1",
+        "HDRMaxValue": "4.00",
+        "SDRBrightness": "0",
+        "SDRContrast": "0",
+        "SDRClarity": "0",
+        "SDRHighlights": "0",
+        "SDRShadows": "0",
+        "SDRWhites": "0",
+        "SDRBlend": "0",
+    }
+    client.app.state.xmp_store.mutate_develop(frame, hdr_updates)
+    raw = library / "2025.08/IMG_1234.RAF"
+    jpeg = library / "2025.08/IMG_1234.JPG"
+    sidecar_before = sidecar.read_bytes()
+    develop_before = client.app.state.xmp_store.read_develop(frame)
+    media_before = (raw.read_bytes(), jpeg.read_bytes())
+
+    response = client.post(
+        "/batch/apply",
+        data=_batch_hdr_form_data(frame.id, rating_value=5),
+        headers={"Origin": "http://testserver"},
+    )
+
+    assert response.status_code == 200
+    document = lxml_html.fromstring(response.text)
+    photo = document.xpath(f"//*[@data-batch-result-photo='{frame.id}']")[0]
+    channels = photo.xpath(".//*[contains(@class, 'batch-channel')]")
+    assert [" ".join(channel.text_content().split()) for channel in channels] == [
+        "XMPXMP: metadata editorial publicada atomicamente.",
+        (
+            "Lightroom HDRLightroom HDR: os valores escolhidos já estavam satisfeitos; nenhuma "
+            "alteração foi necessária."
+        ),
+    ]
+    assert sidecar.read_bytes() != sidecar_before
+    assert b'custom:keep="unchanged"' in sidecar.read_bytes()
+    assert client.app.state.xmp_store.read(frame).rating == 5
+    develop = client.app.state.xmp_store.read_develop(frame)
+    assert develop.hdr_enabled is True
+    assert develop.hdr_max_value == develop_before.hdr_max_value == "4.00"
+    assert develop.sdr_brightness == develop_before.sdr_brightness == 0
+    assert client.app.state.curation_index.get(frame.id).editorial.rating == 5
+    assert (raw.read_bytes(), jpeg.read_bytes()) == media_before
+
+
+def test_concurrent_sync_replays_batch_state_read_after_its_stale_xmp_observation(
+    library_paths: tuple[Path, Path],
+    jpeg_bytes: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    library, cache = library_paths
+    initial_sidecar = _partial_flag_xmp("1", "False").replace(b'xmp:Rating="4"', b'xmp:Rating="2"')
+    client, frame, sidecar = _client_with_frame(
+        library,
+        cache,
+        jpeg_bytes,
+        sidecar=initial_sidecar,
+    )
+    raw = library / "2025.08/IMG_1234.RAF"
+    jpeg = library / "2025.08/IMG_1234.JPG"
+    media_before = (raw.read_bytes(), jpeg.read_bytes())
+    stale_xmp_read = Event()
+    release_sync = Event()
+    real_read = XMPStore.read
+
+    def read_then_pause(store: XMPStore, observed_frame):
+        state = real_read(store, observed_frame)
+        if observed_frame.id == frame.id and not stale_xmp_read.is_set():
+            assert state.rating == 2
+            stale_xmp_read.set()
+            assert release_sync.wait(timeout=5)
+        return state
+
+    monkeypatch.setattr(XMPStore, "read", read_then_pause)
+
+    started = _start_sync(client)
+    assert started.status_code == 200
+    assert stale_xmp_read.wait(timeout=5)
+
+    try:
+        response = client.post(
+            "/batch/apply",
+            data={
+                "csrf": CSRF,
+                "photo_ids": json.dumps([frame.id]),
+                "flag_mode": "keep",
+                "rating_mode": "set",
+                "rating_value": "5",
+                "label_mode": "keep",
+                "keywords_mode": "keep",
+                "fuji_mode": "keep",
+                "hdr_mode": "keep",
+            },
+            headers={"Origin": "http://testserver"},
+        )
+        assert response.status_code == 200
+        assert (indexed_after_batch := client.app.state.curation_index.get(frame.id))
+        assert indexed_after_batch.editorial.rating == 5
+    finally:
+        release_sync.set()
+
+    status = _wait_for_sync(client.app)
+    indexed_after_sync = client.app.state.curation_index.get(frame.id)
+    readback = real_read(client.app.state.xmp_store, frame)
+
+    assert status.state == "complete"
+    assert indexed_after_sync is not None
+    assert indexed_after_sync.editorial.rating == 5
+    assert readback.rating == 5
+    assert sidecar.exists()
+    assert (raw.read_bytes(), jpeg.read_bytes()) == media_before
+    assert client.app.state.index_reconciler.last_result is not None
+    assert client.app.state.index_reconciler.last_result.updated_count == 1
+
+
+def test_batch_continues_selected_photos_after_first_sqlite_update_failure(
+    library_paths: tuple[Path, Path],
+    jpeg_bytes: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    library, cache = library_paths
+    for name in ("FIRST.JPG", "SECOND.JPG"):
+        (library / name).write_bytes(jpeg_bytes)
+    app = create_curation_app(library, cache, write_enabled=True, csrf_token=CSRF)
+    client = TestClient(app)
+    frames = tuple(app.state.curation_index.query_frames(FrameQuery(), 1, 24))
+    photo_ids = tuple(frame.id for frame in frames)
+    media_before = {frame.jpeg_rel: (library / frame.jpeg_rel).read_bytes() for frame in frames}
+    real_update = app.state.curation_index.update_editorial_state
+    update_attempts: list[str] = []
+
+    def fail_first_update_with_wal(photo_id, state):
+        update_attempts.append(photo_id)
+        if len(update_attempts) == 1:
+            Path(f"{app.state.curation_index.database_path}-wal").write_bytes(
+                b"injected uncommitted WAL companion"
+            )
+        return real_update(photo_id, state)
+
+    monkeypatch.setattr(
+        app.state.curation_index,
+        "update_editorial_state",
+        fail_first_update_with_wal,
+    )
+
+    response = client.post(
+        "/batch/apply",
+        data={
+            "csrf": CSRF,
+            "photo_ids": json.dumps(photo_ids),
+            "flag_mode": "keep",
+            "rating_mode": "set",
+            "rating_value": "5",
+            "label_mode": "keep",
+            "keywords_mode": "keep",
+            "fuji_mode": "keep",
+            "hdr_mode": "keep",
+        },
+        headers={"Origin": "http://testserver"},
+    )
+
+    assert response.status_code == 200
+    document = lxml_html.fromstring(response.text)
+    operation = document.xpath("//*[@data-batch-result='true']")[0]
+    items = document.xpath("//*[@data-batch-result-photo]")
+    assert operation.get("data-batch-outcome") == "partial"
+    assert [item.get("data-batch-result-photo") for item in items] == list(photo_ids)
+    assert [item.get("data-batch-outcome") for item in items] == ["partial", "partial"]
+    assert update_attempts == list(photo_ids)
+    assert "não existe mais no snapshot" not in response.text
+    assert response.text.count("sidecar publicado, mas o índice SQLite exige sincronização") == 2
+    assert app.state.curation_index.snapshot_state == "sync-required"
+    for frame in frames:
+        assert app.state.xmp_store.read(frame).rating == 5
+        assert (library / frame.authority_rel).exists()
+        assert (library / frame.jpeg_rel).read_bytes() == media_before[frame.jpeg_rel]
+
+
+def test_batch_noop_reports_no_change_and_preserves_sidecar_hash_and_mtime(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    client, frame, sidecar = _client_with_frame(
+        library,
+        cache,
+        jpeg_bytes,
+        sidecar=_partial_flag_xmp("1", "False"),
+    )
+    before_hash = hashlib.sha256(sidecar.read_bytes()).hexdigest()
+    before_mtime_ns = sidecar.stat().st_mtime_ns
+
+    response = client.post(
+        "/batch/apply",
+        data={
+            "csrf": CSRF,
+            "photo_ids": json.dumps([frame.id]),
+            "flag_mode": "keep",
+            "rating_mode": "set",
+            "rating_value": "4",
+            "label_mode": "keep",
+            "keywords_mode": "keep",
+            "fuji_mode": "keep",
+            "hdr_mode": "keep",
+        },
+        headers={"Origin": "http://testserver"},
+    )
+
+    assert response.status_code == 200
+    document = lxml_html.fromstring(response.text)
+    operation = document.xpath("//*[@data-batch-result='true']")[0]
+    photo = document.xpath(f"//*[@data-batch-result-photo='{frame.id}']")[0]
+    assert operation.get("data-batch-outcome") == "success"
+    assert photo.get("data-batch-outcome") == "success"
+    assert "o estado editorial já estava satisfeito" in response.text
+    assert "nenhuma alteração foi necessária" in response.text
+    assert "metadata editorial publicada atomicamente" not in response.text
+    assert hashlib.sha256(sidecar.read_bytes()).hexdigest() == before_hash
+    assert sidecar.stat().st_mtime_ns == before_mtime_ns
+
+
+def _batch_rating_form_data(photo_ids: list[str], rating_value: int = 4) -> dict[str, str]:
+    return {
+        "csrf": CSRF,
+        "photo_ids": json.dumps(photo_ids),
+        "flag_mode": "keep",
+        "rating_mode": "set",
+        "rating_value": str(rating_value),
+        "label_mode": "keep",
+        "keywords_mode": "keep",
+        "fuji_mode": "keep",
+        "hdr_mode": "keep",
+    }
+
+
+def test_batch_apply_route_accepts_selection_above_the_removed_hundred_photo_ceiling(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    for index in range(250):
+        (library / f"IMG_{index:04d}.JPG").write_bytes(jpeg_bytes)
+    app = create_curation_app(library, cache, write_enabled=True, csrf_token=CSRF)
+    client = TestClient(app)
+    frames = tuple(app.state.curation_index.query_frames(FrameQuery(), 1, 1000))
+    selected = frames[:160]
+    untouched = frames[160:]
+    before = {frame.id: app.state.curation_index.get(frame.id).editorial for frame in frames}
+    media_before = {
+        frame.jpeg_rel: (library / frame.jpeg_rel).read_bytes() for frame in frames
+    }
+    form_data = _batch_rating_form_data([frame.id for frame in selected])
+
+    assert len(frames) == 250
+    assert len(form_data["photo_ids"]) > 4096
+
+    response = client.post(
+        "/batch/apply",
+        data=form_data,
+        headers={"Origin": "http://testserver"},
+    )
+
+    assert response.status_code == 200
+    document = lxml_html.fromstring(response.text)
+    items = document.xpath("//*[@data-batch-result-photo]")
+    assert [item.get("data-batch-result-photo") for item in items] == [
+        frame.id for frame in selected
+    ]
+    assert {item.get("data-batch-outcome") for item in items} == {"success"}
+    for frame in selected:
+        assert app.state.xmp_store.read(frame).rating == 4
+        assert app.state.curation_index.get(frame.id).editorial.rating == 4
+    for frame in untouched:
+        assert not (library / frame.authority_rel).exists()
+        assert app.state.curation_index.get(frame.id).editorial == before[frame.id]
+    for frame in frames:
+        assert (library / frame.jpeg_rel).read_bytes() == media_before[frame.jpeg_rel]
+
+
+def test_batch_route_accepts_a_form_body_above_the_previous_transport_ceiling(
+    library_paths: tuple[Path, Path],
+):
+    library, cache = library_paths
+    app = create_curation_app(library, cache, write_enabled=True, csrf_token=CSRF)
+    client = TestClient(app)
+    photo_ids = [f"{index:024x}" for index in range(1500)]
+    form_data = _batch_rating_form_data(photo_ids)
+
+    assert len(form_data["photo_ids"]) > 16 * 1024
+
+    response = client.post(
+        "/batch/apply",
+        data=form_data,
+        headers={"Origin": "http://testserver"},
+    )
+
+    assert response.status_code == 200
+    document = lxml_html.fromstring(response.text)
+    items = document.xpath("//*[@data-batch-result-photo]")
+    assert [item.get("data-batch-result-photo") for item in items] == photo_ids
+    assert {item.get("data-batch-outcome") for item in items} == {"failed"}
+
+
+def test_batch_body_cap_is_sixteen_mebibytes():
+    assert MAX_BATCH_BODY_BYTES == 16 * 1024 * 1024
+
+
+def test_batch_route_accepts_a_body_above_the_previous_four_mebibyte_cap(
+    library_paths: tuple[Path, Path],
+):
+    library, cache = library_paths
+    app = create_curation_app(library, cache, write_enabled=True, csrf_token=CSRF)
+    client = TestClient(app)
+    # One id repeated: this pins the transport cap, not the fan-out into the result panel.
+    photo_ids = ["0" * 24] * (4 * 1024 * 1024 // 27 + 2048)
+    body = urlencode(_batch_rating_form_data(photo_ids))
+
+    assert len(body) > 4 * 1024 * 1024
+    assert len(body) < 16 * 1024 * 1024
+
+    response = client.post(
+        "/batch/apply",
+        content=body.encode(),
+        headers={
+            "Origin": "http://testserver",
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+    )
+
+    assert response.status_code == 200
+
+
+def test_batch_route_rejects_a_body_above_sixteen_mebibytes(
+    library_paths: tuple[Path, Path],
+):
+    library, cache = library_paths
+    app = create_curation_app(library, cache, write_enabled=True, csrf_token=CSRF)
+    client = TestClient(app)
+    oversized_count = 16 * 1024 * 1024 // 27 + 2048
+    oversized_selection = json.dumps(["0" * 24] * oversized_count)
+    body = f"csrf={CSRF}&photo_ids={oversized_selection}"
+
+    assert len(body) > 16 * 1024 * 1024
+
+    response = client.post(
+        "/batch/apply",
+        content=body.encode(),
+        headers={
+            "Origin": "http://testserver",
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+    )
+
+    assert response.status_code == 413
+
+
+def test_other_routes_keep_the_default_bounded_form_body(library_paths: tuple[Path, Path]):
+    library, cache = library_paths
+    app = create_curation_app(library, cache, csrf_token=CSRF)
+    client = TestClient(app)
+
+    response = client.post(
+        "/settings/sync",
+        content=("csrf=" + CSRF + "x" * (4096 + 1024)).encode(),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+
+    assert response.status_code == 413
+
+
+def test_detail_ui_and_gallery_index_show_flat_and_same_leaf_hierarchy(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    sidecar = b"""<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+   xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/"
+   xmlns:dc="http://purl.org/dc/elements/1.1/"
+   xmlns:lr="http://ns.adobe.com/lightroom/1.0/"
+   xmpDM:pick="0">
+   <dc:subject><rdf:Bag><rdf:li>2025</rdf:li></rdf:Bag></dc:subject>
+   <lr:hierarchicalSubject><rdf:Bag><rdf:li>contexto|2025</rdf:li></rdf:Bag></lr:hierarchicalSubject>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>"""
+    client, frame, xmp_path = _client_with_frame(library, cache, jpeg_bytes, sidecar=sidecar)
+
+    detail = client.get(f"/photo/{frame.id}")
+    flat_filter = client.get("/?keyword=2025")
+    hierarchy_filter = client.get("/?keyword=CONTEXTO|2025")
+
+    assert detail.status_code == 200
+    document = lxml_html.fromstring(detail.text)
+    chips = [
+        " ".join(node.text_content().split())
+        for node in document.xpath(
+            "//*[contains(concat(' ', normalize-space(@class), ' '), ' keyword-chip-label ')]"
+        )
+    ]
+    assert chips == ["2025", "contexto › 2025"]
+    assert frame.display_name in flat_filter.text
+    assert frame.display_name in hierarchy_filter.text
+    assert client.app.state.curation_index.get(frame.id).editorial.keywords == (
+        "2025",
+        "contexto|2025",
+    )
+
+    remove_hierarchy = client.post(
+        f"/photo/{frame.id}/keyword/remove",
+        data={"csrf": CSRF, "keyword": "contexto|2025"},
+        headers={"HX-Request": "true", "Origin": "http://testserver"},
+    )
+
+    assert remove_hierarchy.status_code == 200
+    assert _xmp_array_values(xmp_path, SUBJECT) == ["2025"]
+    assert _xmp_array_values(xmp_path, HIERARCHICAL_SUBJECT) == []
+    assert client.app.state.curation_index.get(frame.id).editorial.keywords == ("2025",)
+
+
+def test_gallery_and_detail_bound_invalid_existing_keyword_sidecar(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    client, frame, sidecar = _client_with_frame(library, cache, jpeg_bytes)
+    sidecar.write_bytes(_invalid_keyword_xmp())
+    client = TestClient(client.app, raise_server_exceptions=False)
+
+    gallery = client.get("/")
+    detail = client.get(f"/photo/{frame.id}")
+
+    assert gallery.status_code == 200
+    assert detail.status_code == 200
+    assert "erro de leitura do XMP" in gallery.text
+    assert "XMP não pôde ser lido" in detail.text
+    assert "Keywords indisponíveis" in detail.text
+
+
+def test_sync_bounds_invalid_existing_keyword_to_photo_without_failing_snapshot(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    client, frame, sidecar = _client_with_frame(library, cache, jpeg_bytes)
+    sidecar.write_bytes(_invalid_keyword_xmp())
+    before = sidecar.read_bytes()
+
+    started = _start_sync(client)
+    status = _wait_for_sync(client.app)
+
+    assert started.status_code == 200
+    assert status.state == "complete"
+    assert client.app.state.curation_index.get(frame.id).editorial.keywords == ()
+    assert sidecar.read_bytes() == before
+
+
+def test_cross_field_flag_values_use_pick_without_blocking_other_editorial_fields(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    client, frame, sidecar = _client_with_frame(
+        library,
+        cache,
+        jpeg_bytes,
+        sidecar=_partial_flag_xmp("1", "False"),
+    )
+    before = sidecar.read_bytes()
+
+    gallery = client.get("/")
+    detail = client.get(f"/photo/{frame.id}")
+
+    assert gallery.status_code == 200
+    assert "erro de leitura do XMP" not in gallery.text
+    assert "card-state-error" not in gallery.text
+    assert 'class="card-error"' not in gallery.text
+    assert detail.status_code == 200
+    assert "XMP não pôde ser lido" not in detail.text
+    assert "Keywords indisponíveis" not in detail.text
+    document = lxml_html.fromstring(detail.text)
+    flag_group = document.xpath("//*[@data-inspector-group='flag']")[0]
+    rating_group = document.xpath("//*[@data-inspector-group='rating']")[0]
+    label_group = document.xpath("//*[@data-inspector-group='label']")[0]
+    assert not document.xpath(
+        "//*[contains(concat(' ', normalize-space(@class), ' '), ' flag-field-message ')]"
+    )
+    assert len(flag_group.xpath(".//button[not(@disabled)]")) == 3
+    assert flag_group.xpath(".//button[@aria-pressed='true' and @aria-label='Marcar como Pick']")
+    assert len(rating_group.xpath(".//button[not(@disabled)]")) == 6
+    assert len(label_group.xpath(".//button[not(@disabled)]")) == 4
+    assert rating_group.xpath(".//button[@aria-pressed='true' and @aria-label='4 estrelas']")
+    assert label_group.xpath(".//button[@aria-pressed='true' and @aria-label='Verde']")
+    assert document.xpath("//input[@name='keyword' and not(@disabled)]")
+    assert "existing-keyword" in detail.text
+
+    added = client.post(
+        f"/photo/{frame.id}/keyword/add",
+        data={"csrf": CSRF, "keyword": "old-cars"},
+        headers={"HX-Request": "true", "Origin": "http://testserver"},
+    )
+    updated = sidecar.read_bytes()
+
+    assert added.status_code == 200
+    assert "Keyword adicionada: old-cars." in added.text
+    assert _xmp_array_values(sidecar, SUBJECT) == ["existing-keyword", "old-cars"]
+    assert b'xmpDM:pick="1"' in updated
+    assert b'xmpDM:good="False"' in updated
+    assert b'custom:keep="unchanged"' in updated
+    assert b"preserve-web-partial-flag-comment" in updated
+    assert before != updated
+    indexed = client.app.state.curation_index.get(frame.id)
+    assert indexed is not None
+    assert indexed.editorial.flag is Flag.PICK
+    assert indexed.editorial.good is False
+    assert indexed.editorial.rating == 4
+    assert indexed.editorial.label == "Green"
+    assert indexed.editorial.keywords == ("existing-keyword", "old-cars")
+
+
+def test_good_only_is_independent_in_ui_index_and_flag_filters(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    client, frame, sidecar = _client_with_frame(
+        library,
+        cache,
+        jpeg_bytes,
+        sidecar=_partial_flag_xmp(None, "False"),
+    )
+
+    gallery = client.get("/")
+    detail = client.get(f"/photo/{frame.id}")
+    document = lxml_html.fromstring(detail.text)
+    flag_group = document.xpath("//*[@data-inspector-group='flag']")[0]
+    gallery_document = lxml_html.fromstring(gallery.text)
+    card = gallery_document.get_element_by_id(f"photo-card-{frame.id}")
+    indexed = client.app.state.curation_index.get(frame.id)
+
+    assert gallery.status_code == 200
+    assert "is-rejected" not in card.get("class", "").split()
+    assert card.xpath("./a[contains(@title, 'Sem flag')]")
+    assert detail.status_code == 200
+    assert flag_group.xpath(".//button[@aria-label='Remover flag' and @aria-pressed='true']")
+    assert not flag_group.xpath(
+        ".//button[@aria-label='Marcar como Reject' and @aria-pressed='true']"
+    )
+    assert document.xpath("//input[@name='keyword' and not(@disabled)]")
+    assert "XMP não pôde ser lido" not in detail.text
+    assert indexed is not None
+    assert indexed.editorial.flag is Flag.UNFLAGGED
+    assert indexed.editorial.good is False
+    assert client.app.state.curation_index.query_count(FrameQuery(flag="reject")) == 0
+    assert client.app.state.curation_index.query_count(FrameQuery(flag="unflagged")) == 1
+    assert b"xmpDM:pick=" not in sidecar.read_bytes()
+    assert b'xmpDM:good="False"' in sidecar.read_bytes()
+
+
+def test_gallery_exposes_batch_selectors_only_after_an_explicit_accessible_mode(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    client, frame, _ = _client_with_frame(library, cache, jpeg_bytes)
+
+    gallery = client.get("/")
+    document = lxml_html.fromstring(gallery.text)
+    mode_buttons = document.xpath("//button[@data-batch-mode-toggle='true']")
+    selectors = document.xpath(
+        f"//*[@id='photo-card-{frame.id}']//button[@data-batch-toggle='true']"
+    )
+
+    assert gallery.status_code == 200
+    assert len(mode_buttons) == 1
+    assert mode_buttons[0].get("aria-pressed") == "false"
+    assert mode_buttons[0].get("aria-label") == "Entrar no modo de seleção em lote"
+    assert len(selectors) == 1
+    assert selectors[0].get("hidden") is not None
+
+
+def test_detail_ui_rejects_new_hierarchical_keyword_without_mutating_xmp(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    client, frame, sidecar = _client_with_frame(library, cache, jpeg_bytes)
+    assert not sidecar.exists()
+
+    add = client.post(
+        f"/photo/{frame.id}/keyword/add",
+        data={"csrf": CSRF, "keyword": "contexto|2025"},
+        headers={"HX-Request": "true", "Origin": "http://testserver"},
+    )
+
+    assert add.status_code == 200
+    assert add.headers["X-PhotoTool-Error-Status"] == "400"
+    assert "somente keywords planas" in add.text
+    assert not sidecar.exists()
+    assert client.app.state.curation_index.get(frame.id).editorial.keywords == ()
+
+
+def test_detail_inspector_uses_compact_rails_and_trailing_keyword_action(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    long_keyword = "São Paulo — carros antigos — " + "memória-urbana-" * 5 + "fim"
+    sidecar = f"""<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+   xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/"
+   xmlns:dc="http://purl.org/dc/elements/1.1/"
+   xmlns:lr="http://ns.adobe.com/lightroom/1.0/"
+   xmpDM:pick="1" xmpDM:good="True" xmp:Rating="3" xmp:Label="Yellow">
+   <dc:subject><rdf:Bag><rdf:li>{long_keyword}</rdf:li><rdf:li>ação</rdf:li></rdf:Bag></dc:subject>
+   <lr:hierarchicalSubject><rdf:Bag><rdf:li>projetos|{long_keyword}</rdf:li></rdf:Bag></lr:hierarchicalSubject>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>""".encode()
+    client, frame, _ = _client_with_frame(library, cache, jpeg_bytes, sidecar=sidecar)
+
+    detail = client.get(f"/photo/{frame.id}")
+    css = client.get("/asset/style?v=" + client.app.state.asset_versions["style"])
+
+    assert detail.status_code == 200
+    document = lxml_html.fromstring(detail.text)
+    for group_label, expected_count in (("Flag", 3), ("Estrelas", 6), ("Cor", 4)):
+        group = document.xpath(
+            f"//*[@role='group' and @aria-label='{group_label}' and @data-inspector-group]"
+        )[0]
+        buttons = group.xpath(".//button")
+        selected = group.xpath(".//button[@aria-pressed='true']")
+        assert len(buttons) == expected_count
+        assert len(selected) == 1
+
+    keyword_form = document.xpath("//form[contains(@class, 'keyword-add-form')]")[0]
+    keyword_input = keyword_form.xpath(".//input[@type='search' and @name='keyword']")[0]
+    keyword_button = keyword_form.xpath(".//button[contains(@class, 'keyword-add-button')]")[0]
+    assert keyword_input.get("aria-label") == "Nova keyword"
+    assert keyword_button.get("aria-label") == "Adicionar keyword"
+    assert keyword_button.get("title") == "Adicionar"
+    assert keyword_button.xpath(
+        ".//span[contains(@class, 'sr-only')][normalize-space()='Adicionar keyword']"
+    )
+    assert not keyword_button.xpath(".//span[not(contains(@class, 'sr-only'))]")
+    assert "Adicionar</span>" not in etree.tostring(keyword_form, encoding="unicode")
+    assert "0 keywords" not in detail.text
+    assert "2 keywords" not in detail.text
+    chip_labels = document.xpath(
+        "//*[contains(concat(' ', normalize-space(@class), ' '), ' keyword-chip-label ')]"
+    )
+    assert any("São Paulo" in label.text_content() for label in chip_labels)
+    assert any(
+        label.get("title") and "memória-urbana" in label.get("title") for label in chip_labels
+    )
+
+    assert "grid-template-columns: minmax(0, 1fr) 44px" in css.text
+    assert ".keyword-add-button" in css.text
+    assert "width: 44px" in css.text
+    assert "overflow-wrap: anywhere" in css.text
+    assert "white-space: normal" in css.text
+    assert ".control-row button.active::after" in css.text
+    assert 'content: "✓"' in css.text
+
+
+def test_keyword_xmp_write_reports_sync_required_when_index_update_fails(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes, monkeypatch: pytest.MonkeyPatch
+):
+    library, cache = library_paths
+    client, frame, sidecar = _client_with_frame(library, cache, jpeg_bytes)
+
+    def fail_index_update(_photo_id, _state):
+        raise sqlite3.OperationalError("injected stale keyword index")
+
+    monkeypatch.setattr(
+        client.app.state.curation_index, "update_editorial_state", fail_index_update
+    )
+
+    add = client.post(
+        f"/photo/{frame.id}/keyword/add?flag=pick",
+        data={"csrf": CSRF, "keyword": "stale-index"},
+        headers={"HX-Request": "true", "Origin": "http://testserver"},
+    )
+    filtered_after_add = client.get("/?keyword=stale-index")
+
+    assert add.status_code == 200
+    assert add.headers["X-PhotoTool-Error-Status"] == "503"
+    assert "Keyword adicionada" not in add.text
+    assert "XMP foi atualizado" in add.text
+    assert "índice" in add.text
+    assert "Sincronize a biblioteca" in add.text
+    assert _xmp_array_values(sidecar, SUBJECT) == ["stale-index"]
+    assert _xmp_array_values(sidecar, HIERARCHICAL_SUBJECT) == ["stale-index"]
+    assert frame.display_name not in filtered_after_add.text
+    assert client.app.state.curation_index.snapshot_state == "sync-required"
+
+
+def test_asset_urls_are_content_versioned_and_cache_coherent(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes, tmp_path: Path
+):
+    library, cache = library_paths
+    (library / "ASSET.JPG").write_bytes(jpeg_bytes)
+    app = create_curation_app(library, cache, csrf_token=CSRF)
+    client = TestClient(app)
+    style_version = app.state.asset_versions["style"]
+    app_version = app.state.asset_versions["app"]
+
+    gallery = client.get("/")
+    error_page = client.get(f"/?page={MAX_GALLERY_PAGE + 1}")
+    style = client.get(f"/asset/style?v={style_version}")
+    stale_style = client.get("/asset/style?v=stale")
+    app_asset = client.get(f"/asset/app?v={app_version}")
+
+    assert f"/asset/style?v={style_version}" in gallery.text
+    assert f"/asset/app?v={app_version}" in gallery.text
+    assert f"/asset/style?v={style_version}" in error_page.text
+    assert f"/asset/app?v={app_version}" in error_page.text
+    assert style.headers["cache-control"] == "public, max-age=31536000, immutable"
+    assert app_asset.headers["cache-control"] == "public, max-age=31536000, immutable"
+    assert stale_style.headers["cache-control"] == "no-cache, max-age=0, must-revalidate"
+    assert style.headers["etag"] == f'"{style_version}"'
+
+    scratch = tmp_path / "asset.txt"
+    scratch.write_text("primeira geração", encoding="utf-8")
+    first = _asset_digest(scratch)
+    scratch.write_text("segunda geração", encoding="utf-8")
+    assert _asset_digest(scratch) != first
+
+
+def test_date_filter_options_are_bounded_to_observed_capture_dates(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    (library / "JULY.JPG").write_bytes(_metadata_jpeg("2026:07:14 09:08:07"))
+    (library / "JULY-LATER.JPG").write_bytes(_metadata_jpeg("2026:07:20 10:11:12"))
+    (library / "MARCH.JPG").write_bytes(_metadata_jpeg("2025:03:02 03:04:05"))
+    (library / "NO-DATE.JPG").write_bytes(jpeg_bytes)
+    app = create_curation_app(library, cache, csrf_token=CSRF)
+
+    options = app.state.curation_index.date_filter_options()
+    no_filter = app.state.curation_index.query_frames(FrameQuery(), 1, 10)
+    july_filter = app.state.curation_index.query_frames(
+        FrameQuery(start_date="2026-07-01", end_date="2026-07-31"), 1, 10
+    )
+
+    assert options.years == ((2026, 2), (2025, 1))
+    assert options.months_for(2026) == ((7, 2),)
+    assert options.days_for(2026, 7) == ((20, 1), (14, 1))
+    assert {frame.display_name for frame in no_filter} == {
+        "JULY.JPG",
+        "JULY-LATER.JPG",
+        "MARCH.JPG",
+        "NO-DATE.JPG",
+    }
+    assert {frame.display_name for frame in july_filter} == {"JULY.JPG", "JULY-LATER.JPG"}
+
+
+def test_date_drilldown_html_uses_start_end_without_extra_query_semantics(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    (library / "JULY.JPG").write_bytes(_metadata_jpeg("2026:07:14 09:08:07"))
+    (library / "AUGUST.JPG").write_bytes(_metadata_jpeg("2026:08:03 09:08:07"))
+    (library / "OLD.JPG").write_bytes(_metadata_jpeg("2025:01:02 09:08:07"))
+    client = TestClient(create_curation_app(library, cache, csrf_token=CSRF))
+
+    gallery = client.get("/")
+    selected_year = client.get("/?start=2026-01-01&end=2026-12-31")
+    selected_month = client.get("/?start=2026-07-01&end=2026-07-31")
+    selected_day = client.get("/?start=2026-07-14&end=2026-07-14")
+
+    assert gallery.status_code == 200
+    assert 'data-date-choice="true"' in gallery.text
+    assert 'data-date-level="year"' in gallery.text
+    assert 'data-date-start="2026-01-01"' in gallery.text
+    assert 'data-date-end="2026-12-31"' in gallery.text
+    assert 'name="start"' in gallery.text
+    assert 'name="end"' in gallery.text
+    assert 'name="date_year"' not in gallery.text
+    assert 'name="date_month"' not in gallery.text
+    assert "Intervalo específico" in gallery.text
+    assert "Sem JavaScript, use Intervalo específico e pressione Aplicar." in gallery.text
+    assert 'type="button"' in gallery.text
+    assert 'data-date-choice="true"' in gallery.text
+
+    assert 'data-date-level="month"' in selected_year.text
+    assert "jul" in selected_year.text
+    assert "ago" in selected_year.text
+    assert 'data-date-start="2026-07-01"' in selected_year.text
+    assert 'data-date-end="2026-07-31"' in selected_year.text
+    assert 'class="date-choice date-choice-year is-active"' in selected_year.text
+    assert 'data-date-level-panel="month" data-date-year="2026"' in selected_year.text
+
+    assert 'data-date-level="day"' in selected_month.text
+    assert 'data-date-start="2026-07-14"' in selected_month.text
+    assert 'data-date-end="2026-07-14"' in selected_month.text
+    assert 'class="date-choice date-choice-month is-active"' in selected_month.text
+
+    assert 'class="date-choice date-choice-day is-active"' in selected_day.text
+    assert 'value="2026-07-14" data-date-bound="start"' in selected_day.text
+    assert 'value="2026-07-14" data-date-bound="end"' in selected_day.text
+
+
+def test_query_state_is_preserved_in_pagination_detail_navigation_and_return(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    for number in range(25):
+        (library / f"IMG_{number:04}.JPG").write_bytes(jpeg_bytes)
+    app = create_curation_app(library, cache, write_enabled=True, csrf_token=CSRF)
+    client = TestClient(app)
+    query = FrameQuery(search="IMG", min_rating=0, gps="missing")
+    frame = app.state.curation_index.query_frames(query, 2, 24)[0]
+
+    gallery = client.get("/?q=IMG&min_rating=0&gps=missing&page=2")
+    detail_url = f"/photo/{frame.id}?q=IMG&min_rating=0&gps=missing&page=2"
+    detail = client.get(detail_url)
+
+    assert gallery.status_code == 200
+    assert (
+        f'href="/photo/{frame.id}?q=IMG&amp;min_rating=0&amp;gps=missing&amp;page=2"'
+        in gallery.text
+    )
+    assert detail.status_code == 200
+    assert 'href="/?q=IMG&amp;min_rating=0&amp;gps=missing&amp;page=2"' in detail.text
+    assert "?q=IMG&amp;min_rating=0&amp;gps=missing&amp;page=2" in detail.text
+    assert (
+        f'action="/photo/{frame.id}/flag/pick?q=IMG&amp;min_rating=0&amp;gps=missing&amp;page=2"'
+        in detail.text
+    )
+
+
+def test_applied_filter_chips_use_href_navigation_not_draft_clear_controls(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    (library / "FILTERED.JPG").write_bytes(jpeg_bytes)
+    client = TestClient(create_curation_app(library, cache, csrf_token=CSRF))
+
+    response = client.get("/?start=2026-07-12&end=2026-07-12&flag=pick&min_rating=5&gps=missing")
+
+    assert response.status_code == 200
+    document = lxml_html.fromstring(response.text)
+    pick_chip = document.xpath(
+        "//a[contains(concat(' ', normalize-space(@class), ' '), ' active-filter-chip ')][.//span[normalize-space()='Pick']]"
+    )[0]
+    assert pick_chip.get("href") == "/?start=2026-07-12&end=2026-07-12&min_rating=5&gps=missing"
+    assert pick_chip.get("data-applied-clear-query") == "flag"
+    assert pick_chip.get("data-clear-query") is None
+    assert pick_chip.get("aria-label") == "Remover filtro aplicado Pick"
+    assert not document.xpath("//*[@data-clear-query]")
+    assert document.xpath("//button[@type='button' and @data-date-clear='true']")
+
+    equipment_document = lxml_html.fromstring(client.get("/?camera=FUJIFILM+X-T5").text)
+    assert equipment_document.xpath("//button[@type='button' and @data-clear-filter]")
+
+
+def test_gallery_page_parameter_has_an_explicit_upper_bound(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    (library / "PAGED.JPG").write_bytes(jpeg_bytes)
+    app = create_curation_app(library, cache, write_enabled=True, csrf_token=CSRF)
+    frame = app.state.curation_index.query_frames(FrameQuery(), 1, 24)[0]
+    client = TestClient(app)
+    huge_page = "9" * 100
+
+    assert client.get(f"/?page={MAX_GALLERY_PAGE}").status_code == 200
+    for path in (
+        f"/?page={MAX_GALLERY_PAGE + 1}",
+        f"/?page={huge_page}",
+        f"/gallery?page={huge_page}",
+        f"/photo/{frame.id}?page={huge_page}",
+    ):
+        response = client.get(path)
+        assert response.status_code == 400
+        if path.startswith("/gallery"):
+            assert response.text == "Invalid page"
+        else:
+            assert "Filtro inválido" in response.text
+            assert "Invalid page" in response.text
+            assert "Limpar filtros" in response.text
+
+
+def test_gallery_keyword_filter_rejects_oversized_values_without_truncating(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    (library / "KEYWORD.JPG").write_bytes(jpeg_bytes)
+    client = TestClient(create_curation_app(library, cache, csrf_token=CSRF))
+
+    response = client.get("/", params={"keyword": "x" * 161})
+
+    assert response.status_code == 400
+    assert "Filtro inválido" in response.text
+    assert "Invalid keyword filter" in response.text
+
+
+def test_min_rating_zero_filter_label_states_zero_or_more(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    (library / "ZERO-PLUS.JPG").write_bytes(jpeg_bytes)
+    client = TestClient(create_curation_app(library, cache, csrf_token=CSRF))
+
+    response = client.get("/?min_rating=0")
+
+    assert response.status_code == 200
+    document = lxml_html.fromstring(response.text)
+    selected_zero = document.xpath(
+        "//input[@type='radio' and @name='min_rating' and @value='0' and @checked]"
+    )
+    assert len(selected_zero) == 1
+    selected_label = selected_zero[0].getparent()
+    assert "is-active" in selected_label.get("class", "").split()
+    assert selected_label.get("data-selected") == "true"
+    assert selected_label.xpath(".//span[contains(@class, 'filter-choice-selected')]")
+    assert document.xpath(
+        "//label[contains(@class, 'filter-mode-tab-stars') and @aria-selected='true']"
+    )
+    assert " ".join(selected_label.text_content().split()).count("0+") == 1
+    assert not document.xpath("//select[@name='min_rating']/option[text()='Sem estrelas']")
+
+    any_document = lxml_html.fromstring(client.get("/").text)
+    selected_any = any_document.xpath(
+        "//input[@type='radio' and @name='min_rating' and @value='' and @checked]"
+    )[0].getparent()
+    assert " ".join(selected_any.text_content().split()).count("Qualquer") == 1
+    assert "data-auto-submit" not in response.text
+    assert document.xpath("//button[@type='submit']//span[text()='Aplicar']")
 
 
 def test_gallery_preserves_portrait_landscape_square_and_panorama_dimensions(
@@ -338,6 +1623,43 @@ def test_cold_start_serves_valid_snapshot_without_calling_scanner(
     forbidden_walk.assert_not_called()
     assert (database.read_bytes(), database.stat().st_mtime_ns) == database_before
     assert (photo.read_bytes(), photo.stat().st_mtime_ns) == photo_before
+
+
+def test_cold_start_refuses_v2_snapshot_without_keyword_table_as_sync_required(
+    library_paths: tuple[Path, Path], jpeg_bytes: bytes
+):
+    library, cache = library_paths
+    photo = library / "LEGACY-KEYWORDS.JPG"
+    photo.write_bytes(jpeg_bytes)
+    create_curation_app(library, cache, csrf_token=CSRF)
+    database = cache / "curation.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute("DROP TABLE frame_keywords")
+        connection.execute("PRAGMA user_version=2")
+        connection.execute("UPDATE index_metadata SET value='2' WHERE key='format_version'")
+    database_before = (database.read_bytes(), database.stat().st_mtime_ns)
+
+    with patch.object(
+        IndexReconciler,
+        "_scan",
+        side_effect=AssertionError("cold start must not scan v2 keyword-incomplete snapshot"),
+    ) as forbidden_scan:
+        app = create_cold_start_app(library, cache, csrf_token=CSRF)
+        client = TestClient(app)
+        gallery = client.get("/")
+        filtered = client.get("/?keyword=old-cars")
+        settings = client.get("/settings")
+
+    assert gallery.status_code == 200
+    assert filtered.status_code == 200
+    assert settings.status_code == 200
+    assert app.state.curation_index.snapshot_state == "sync-required"
+    assert "LEGACY-KEYWORDS.JPG" not in gallery.text
+    assert "LEGACY-KEYWORDS.JPG" not in filtered.text
+    assert "Snapshot de uma versão anterior" in settings.text
+    assert "Sincronize a biblioteca" in settings.text
+    forbidden_scan.assert_not_called()
+    assert (database.read_bytes(), database.stat().st_mtime_ns) == database_before
 
 
 def test_valid_snapshot_serves_root_and_settings_without_first_request_directory_scan(
@@ -729,10 +2051,11 @@ def test_month_added_after_startup_appears_after_read_only_reconciliation(
     assert response.status_code == 200
     assert status.state == "complete"
     assert "Sincronização concluída e snapshot publicado." in client.get("/settings").text
-    assert 'value="2026.07"' in refreshed_gallery.text
-    assert "2026.07 (1)" in refreshed_gallery.text
-    assert client.get("/?folder=2026.07").status_code == 200
-    assert "IMG_0701.JPG" in client.get("/?folder=2026.07").text
+    assert "2 fotografias · mais recentes primeiro" in refreshed_gallery.text
+    assert "IMG_0701.JPG" in refreshed_gallery.text
+    assert "IMG_0601.JPG" in refreshed_gallery.text
+    assert client.get("/?q=IMG_0701").status_code == 200
+    assert "IMG_0701.JPG" in client.get("/?q=IMG_0701").text
     assert (june_photo.read_bytes(), june_photo.stat().st_mtime_ns) == june_before
     assert (july_photo.read_bytes(), july_photo.stat().st_mtime_ns) == july_before
 
@@ -1109,10 +2432,13 @@ def test_quick_actions_persist_all_fields_return_card_fragments_and_survive_relo
     assert sidecar.exists()
 
     reload = client.get("/?folder=2025.08")
+    filtered = client.get("/?flag=reject&min_rating=5")
     assert "Reject, 5 estrelas, verde" in reload.text
     assert "is-rejected" in reload.text
     assert reload.text.count("star is-filled") >= 5
     assert "swatch-green" in reload.text
+    assert frame.display_name in filtered.text
+    assert "1 fotografia · mais recentes primeiro" in filtered.text
 
 
 def test_quick_action_failure_returns_real_state_without_optimistic_reject(
@@ -1145,14 +2471,14 @@ def test_non_htmx_quick_action_redirects_back_to_card_not_photo_detail(
     client, frame, _ = _client_with_frame(library, cache, jpeg_bytes)
 
     response = client.post(
-        f"/card/{frame.id}/flag/pick",
+        f"/card/{frame.id}/flag/pick?q=IMG&page=2&min_rating=0",
         data={"csrf": CSRF},
         headers={"Origin": "http://testserver"},
         follow_redirects=False,
     )
 
     assert response.status_code == 303
-    assert response.headers["location"] == f"/?folder=2025.08#photo-card-{frame.id}"
+    assert response.headers["location"] == f"/?q=IMG&min_rating=0&page=2#photo-card-{frame.id}"
     assert not response.headers["location"].startswith("/photo/")
 
 
@@ -1192,7 +2518,7 @@ def test_detail_exposes_real_neighbor_urls_and_accessible_boundary_controls(
         (library / name).write_bytes(jpeg_bytes)
     app = create_curation_app(library, cache, csrf_token=CSRF)
     client = TestClient(app)
-    frames = app.state.curation_index.list_frames(".", 1, 24)
+    frames = app.state.curation_index.query_frames(FrameQuery(), 1, 24)
 
     first = lxml_html.fromstring(client.get(f"/photo/{frames[0].id}").text)
     middle = lxml_html.fromstring(client.get(f"/photo/{frames[1].id}").text)

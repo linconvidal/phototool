@@ -536,6 +536,22 @@ class IndexReconciler:
                 current_item=None,
             )
 
+    def _read_editorial_states(self, frames: list[PhotoFrame]) -> list[PhotoFrame]:
+        from .xmp import XMPError, XMPStore
+
+        store = XMPStore(self.boundary)
+        observed: list[PhotoFrame] = []
+        for frame in frames:
+            if self._shutdown_requested.is_set():
+                raise LibraryScanCancelled("Library scan was cancelled by its owner")
+            try:
+                observed.append(replace(frame, editorial=store.read(frame)))
+            except (LibraryScanCancelled, KeyboardInterrupt):
+                raise
+            except (OSError, RuntimeError, XMPError):
+                observed.append(frame)
+        return observed
+
     def _run_reserved(self) -> None:
         old_versions: dict[str, str] | None = None
         new_versions: dict[str, str] | None = None
@@ -545,11 +561,17 @@ class IndexReconciler:
             frames = self._scan()
             if self._shutdown_requested.is_set():
                 raise LibraryScanCancelled("Library scan was cancelled by its owner")
-            new_versions = {frame.id: CurationIndex.frame_version(frame) for frame in frames}
+            observed_editorial_revision = self.index.observe_editorial_revision()
+            frames = self._read_editorial_states(frames)
             metadata_error_count = sum(frame.metadata.error is not None for frame in frames)
             for frame in frames:
                 self._record_metadata_errors(frame.metadata.error)
-            self.index.rebuild(frames, observer=self._observe_rebuild)
+            self.index.rebuild(
+                frames,
+                observer=self._observe_rebuild,
+                observed_editorial_revision=observed_editorial_revision,
+            )
+            new_versions = self.index.snapshot_versions()
         except Exception:
             LOGGER.exception("Photo library synchronization failed")
             status = self.status

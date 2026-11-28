@@ -12,17 +12,30 @@ class Flag(StrEnum):
     PICK = "pick"
     UNFLAGGED = "unflagged"
     REJECT = "reject"
+    UNKNOWN = "unknown"
 
 
+class FlagStatus(StrEnum):
+    CANONICAL = "canonical"
+    COMPATIBLE = "compatible"
+    UNAVAILABLE = "unavailable"
+
+
+MUTABLE_FLAGS = frozenset({Flag.PICK, Flag.UNFLAGGED, Flag.REJECT})
 SUPPORTED_LABELS = (None, "Red", "Yellow", "Green")
 
 
 @dataclass(frozen=True, slots=True)
 class EditorialState:
     flag: Flag = Flag.UNFLAGGED
+    flag_status: FlagStatus = FlagStatus.CANONICAL
+    flag_error: str | None = None
+    good: bool | None = None
+    good_error: str | None = None
     rating: int = 0
     label: str | None = None
     version: str = "missing"
+    keywords: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +101,7 @@ class PhotoFrame:
     preview_width: int = 3
     preview_height: int = 2
     metadata: PhotoMetadata = field(default_factory=PhotoMetadata)
+    editorial: EditorialState = field(default_factory=EditorialState)
     writable: bool = True
     issue: str | None = None
 

@@ -4,6 +4,9 @@ __pycache__/
 *.pytest_cache
 *.venv
 
+# Generated local evidence
+/runtime_evidence/
+
 # macOS
 .DS_Store
 .pi-subagents
